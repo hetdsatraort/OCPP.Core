@@ -129,6 +129,18 @@ namespace OCPP.Core.Server
             }
         }
 
+        /// <summary>
+        /// Why a transaction message doesn't apply to an open transaction of this charge point:
+        /// "UnknownTransaction", "BelongsTo={chargepoint}" or "AlreadyClosed".
+        /// Such messages are acknowledged without changes: a CALLERROR keeps them in the charger's queue,
+        /// they are resent forever and block the charger's later transaction messages.
+        /// </summary>
+        protected string DescribeUnmatchedTransaction(Transaction transaction)
+        {
+            if (transaction == null) return "UnknownTransaction";
+            if (transaction.ChargePointId != ChargePointStatus?.Id) return $"BelongsTo={transaction.ChargePointId}";
+            return "AlreadyClosed";
+        }
 
         /// <summary>
         /// Helper function for creating and updating the ConnectorStatus in then database

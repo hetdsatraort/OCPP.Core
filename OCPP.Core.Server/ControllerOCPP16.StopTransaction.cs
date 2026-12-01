@@ -92,7 +92,7 @@ namespace OCPP.Core.Server
                     // in the charger's queue: it is resent forever and blocks its later transaction messages.
                     // (A failed DB read above keeps its InternalError, so that stop is retried.)
                     // idTagInfo is optional in StopTransaction.conf and left out: the tag was not checked here
-                    notApplied = "UnknownTransaction";
+                    notApplied = DescribeUnmatchedTransaction(null);
                     stopTransactionResponse.IdTagInfo = null;
                     Logger.LogWarning("StopTransaction => Unknown transaction: id={0} / chargepoint={1} / tag={2} => acknowledged without changes", stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
                 }
@@ -180,9 +180,7 @@ namespace OCPP.Core.Server
                         {
                             // Already closed (not by the system) or belonging to another charge point => nothing
                             // to update, but acknowledge it so the charger drops the stop instead of resending it
-                            notApplied = transaction == null ? "UnknownTransaction"
-                                : transaction.ChargePointId != ChargePointStatus.Id ? $"BelongsTo={transaction.ChargePointId}"
-                                : "AlreadyClosed";
+                            notApplied = DescribeUnmatchedTransaction(transaction);
                             Logger.LogWarning("StopTransaction => {0}: id={1} / chargepoint={2} / tag={3} => acknowledged without changes", notApplied, stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
                         }
                     }

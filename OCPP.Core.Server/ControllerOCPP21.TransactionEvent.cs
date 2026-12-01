@@ -40,6 +40,8 @@ namespace OCPP.Core.Server
 
             int connectorId = 0;
             string msgLogText = string.Empty;
+            // Set when the event is acknowledged without changes (unknown/closed/foreign transaction)
+            string notApplied = null;
 
             try
             {
@@ -206,9 +208,11 @@ namespace OCPP.Core.Server
                         }
                         else
                         {
-                            Logger.LogError("UpdateTransaction => Unknown or not matching transaction: uid='{0}' / chargepoint='{1}' / tag={2}", transactionEventRequest.TransactionInfo?.TransactionId, ChargePointStatus?.Id, idTag);
-                            WriteMessageLog(ChargePointStatus?.Id, null, msgIn.Action, string.Format("UnknownTransaction:UID={0}/Meter={1}", transactionEventRequest.TransactionInfo?.TransactionId, GetMeterValue(transactionEventRequest.MeterValue)), errorCode);
-                            errorCode = ErrorCodes.PropertyConstraintViolation;
+                            // Nothing to update, but acknowledge it (a CALLERROR makes the charger resend it).
+                            // No idTokenInfo: a non-Accepted status could make the charger stop a running charge
+                            notApplied = DescribeUnmatchedTransaction(transaction);
+                            transactionEventResponse.IdTokenInfo = null;
+                            Logger.LogWarning("UpdateTransaction => {0}: uid='{1}' / chargepoint='{2}' / tag={3} => acknowledged without changes", notApplied, transactionEventRequest.TransactionInfo?.TransactionId, ChargePointStatus?.Id, idTag);
                         }
                         #endregion
                     }
@@ -312,10 +316,14 @@ namespace OCPP.Core.Server
                         }
                         else
                         {
-                            // Error unknown transaction id
-                            Logger.LogError("EndTransaction => Unknown or not matching transaction: id={0} / chargepoint={1} / tag={2}", transactionEventRequest.TransactionInfo.TransactionId, ChargePointStatus?.Id, idTag);
-                            WriteMessageLog(ChargePointStatus?.Id, transaction?.ConnectorId, msgIn.Action, string.Format("UnknownTransaction:ID={0}/Meter={1}", transactionEventRequest.TransactionInfo.TransactionId, transactionEventRequest.MeterValue), errorCode);
-                            errorCode = ErrorCodes.PropertyConstraintViolation;
+                            // Nothing to update, but acknowledge it so the charger drops the event instead of
+                            // resending it. The token was not checked => Unknown (idTokenInfo is required when
+                            // the request carried an idToken)
+                            notApplied = DescribeUnmatchedTransaction(transaction);
+                            transactionEventResponse.IdTokenInfo = string.IsNullOrWhiteSpace(idTag)
+                                ? null
+                                : new IdTokenInfoType { Status = AuthorizationStatusEnumType.Unknown };
+                            Logger.LogWarning("EndTransaction => {0}: uid='{1}' / chargepoint='{2}' / tag={3} => acknowledged without changes", notApplied, transactionEventRequest.TransactionInfo?.TransactionId, ChargePointStatus?.Id, idTag);
                         }
 
 
@@ -323,7 +331,8 @@ namespace OCPP.Core.Server
                         // The charge tag which has started the transaction should always be able to stop the transaction.
                         // (The owner needs to release his car :-) and the car can always forcingly stop the transaction)
                         // => if status!=accepted check if it was the starting tag
-                        if (transactionEventResponse.IdTokenInfo.Status != AuthorizationStatusEnumType.Accepted &&
+                        if (notApplied == null &&
+                            transactionEventResponse.IdTokenInfo.Status != AuthorizationStatusEnumType.Accepted &&
                             transaction != null && !string.IsNullOrEmpty(transaction.StartTagId) &&
                             transaction.StartTagId.Equals(idTag, StringComparison.InvariantCultureIgnoreCase))
                         {
@@ -335,7 +344,8 @@ namespace OCPP.Core.Server
 
 
                         // General authorization done. Now check the result and update the transaction
-                        if (transactionEventResponse.IdTokenInfo.Status == AuthorizationStatusEnumType.Accepted)
+                        if (notApplied == null &&
+                            transactionEventResponse.IdTokenInfo.Status == AuthorizationStatusEnumType.Accepted)
                         {
                             try
                             {
@@ -383,9 +393,9 @@ namespace OCPP.Core.Server
                                 }
                                 else
                                 {
-                                    Logger.LogError("EndTransaction => Unknown or not matching transaction: uid='{0}' / chargepoint='{1}' / tag={2}", transactionEventRequest.TransactionInfo?.TransactionId, ChargePointStatus?.Id, idTag);
-                                    WriteMessageLog(ChargePointStatus?.Id, connectorId, msgIn.Action, string.Format("UnknownTransaction:UID={0}/Meter={1}", transactionEventRequest.TransactionInfo?.TransactionId, GetMeterValue(transactionEventRequest.MeterValue)), errorCode);
-                                    errorCode = ErrorCodes.PropertyConstraintViolation;
+                                    // Only if the transaction changed in between => acknowledge without changes (see above)
+                                    notApplied = DescribeUnmatchedTransaction(transaction);
+                                    Logger.LogWarning("EndTransaction => {0}: uid='{1}' / chargepoint='{2}' / tag={3} => acknowledged without changes", notApplied, transactionEventRequest.TransactionInfo?.TransactionId, ChargePointStatus?.Id, idTag);
                                 }
                             }
                             catch (Exception exp)
@@ -404,6 +414,8 @@ namespace OCPP.Core.Server
 
                     msgLogText = $"EndTx => {transactionEventResponse.IdTokenInfo?.Status} | {msgLogText}";
                 }
+
+                if (notApplied != null) msgLogText = $"{msgLogText} | NotApplied: {notApplied}";
 
                 msgOut.JsonPayload = JsonConvert.SerializeObject(transactionEventResponse);
                 Logger.LogTrace("TransactionEvent => Response serialized");
