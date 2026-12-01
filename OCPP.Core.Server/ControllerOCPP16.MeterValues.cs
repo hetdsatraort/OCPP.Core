@@ -67,6 +67,8 @@ namespace OCPP.Core.Server
             try
             {
                 Logger.LogTrace("Processing meter values...");
+                // Unknown measurands (e.g. "Voltage.L1", "CPVoltage") would reject the whole message incl. the energy value
+                string normalized = NormalizePayload(msgIn, NormalizeMeterValuesPayload);
                 MeterValuesRequest meterValueRequest = DeserializeMessage<MeterValuesRequest>(msgIn);
                 Logger.LogTrace("MeterValues => Message deserialized");
 
@@ -191,6 +193,7 @@ namespace OCPP.Core.Server
                         // Sampled while offline (or charger clock is off) => delivered late
                         logParts.Add($"Sampled: {lastSampleTime.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z");
                     }
+                    if (normalized != null) logParts.Add($"Normalized: {normalized}");
                     msgMeterValue = string.Join(" | ", logParts);
 
                     // write charging/meter data in chargepoint status

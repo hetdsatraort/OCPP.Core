@@ -35,10 +35,14 @@ namespace OCPP.Core.Server
             stopTransactionResponse.IdTagInfo = new IdTagInfo();
             Transaction transaction = null;
             string logDetails = null;
+            // Set when the stop is acknowledged without changing anything (unknown/closed/foreign transaction)
+            string notApplied = null;
 
             try
             {
                 Logger.LogTrace("Processing stopTransaction request...");
+                // Non-standard values (e.g. reason "NoLoad") would fail validation => CALLERROR => resent forever
+                string normalized = NormalizePayload(msgIn, NormalizeStopTransactionPayload);
                 StopTransactionRequest stopTransactionRequest = DeserializeMessage<StopTransactionRequest>(msgIn);
                 Logger.LogTrace("StopTransaction => Message deserialized");
 
@@ -64,7 +68,8 @@ namespace OCPP.Core.Server
                     transaction != null ? LogPart("Energy (kWh)", meterStopKWh - transaction.MeterStart) : null,
                     transaction != null ? LogPart("Duration", (stopTransactionRequest.Timestamp.UtcDateTime - transaction.StartTime).ToString(@"d\.hh\:mm\:ss")) : null,
                     LogPart("Timestamp", stopTransactionRequest.Timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'")),
-                    transaction?.StopTime.HasValue == true ? LogPart("PreviouslyClosedAs", transaction.StopReason) : null);
+                    transaction?.StopTime.HasValue == true ? LogPart("PreviouslyClosedAs", transaction.StopReason) : null,
+                    LogPart("Normalized", normalized));
 
                 if (transaction != null)
                 {
@@ -81,12 +86,15 @@ namespace OCPP.Core.Server
                         stopTransactionResponse.IdTagInfo = InternalAuthorize(idTag, ocppMiddleware, transaction.ConnectorId, AuthAction.StopTransaction, transaction?.Uid, transaction?.StartTagId, false);
                     }
                 }
-                else
+                else if (errorCode == null)
                 {
-                    // Error unknown transaction id
-                    Logger.LogError("StopTransaction => Unknown or not matching transaction: id={0} / chargepoint={1} / tag={2}", stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
-                    WriteMessageLog(ChargePointStatus?.Id, transaction?.ConnectorId, msgIn.Action, string.Format("UnknownTransaction:ID={0}/Meter={1}", stopTransactionRequest.TransactionId, stopTransactionRequest.MeterStop), errorCode);
-                    errorCode = ErrorCodes.PropertyConstraintViolation;
+                    // Unknown transaction id => nothing to update, but acknowledge it. A CALLERROR keeps the stop
+                    // in the charger's queue: it is resent forever and blocks its later transaction messages.
+                    // (A failed DB read above keeps its InternalError, so that stop is retried.)
+                    // idTagInfo is optional in StopTransaction.conf and left out: the tag was not checked here
+                    notApplied = "UnknownTransaction";
+                    stopTransactionResponse.IdTagInfo = null;
+                    Logger.LogWarning("StopTransaction => Unknown transaction: id={0} / chargepoint={1} / tag={2} => acknowledged without changes", stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
                 }
 
 
@@ -94,7 +102,8 @@ namespace OCPP.Core.Server
                 // The charge tag which has started the transaction should always be able to stop the transaction.
                 // (The owner needs to release his car :-) and the car can always forcingly stop the transaction)
                 // => if status!=accepted check if it was the starting tag
-                if (stopTransactionResponse.IdTagInfo.Status != IdTagInfoStatus.Accepted &&
+                if (stopTransactionResponse.IdTagInfo != null &&
+                    stopTransactionResponse.IdTagInfo.Status != IdTagInfoStatus.Accepted &&
                     transaction != null && !string.IsNullOrEmpty(transaction.StartTagId) &&
                     transaction.StartTagId.Equals(idTag, StringComparison.InvariantCultureIgnoreCase)) 
                 {
@@ -105,7 +114,7 @@ namespace OCPP.Core.Server
                 
 
                 // General authorization done. Now check the result and update the transaction
-                if (stopTransactionResponse.IdTagInfo.Status == IdTagInfoStatus.Accepted)
+                if (stopTransactionResponse.IdTagInfo?.Status == IdTagInfoStatus.Accepted)
                 {
                     try
                     {
@@ -169,9 +178,12 @@ namespace OCPP.Core.Server
                         }
                         else
                         {
-                            Logger.LogError("StopTransaction => Unknown or not matching transaction: id={0} / chargepoint={1} / tag={2}", stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
-                            WriteMessageLog(ChargePointStatus?.Id, transaction?.ConnectorId, msgIn.Action, string.Format("UnknownTransaction:ID={0}/Meter={1}", stopTransactionRequest.TransactionId, stopTransactionRequest.MeterStop), errorCode);
-                            errorCode = ErrorCodes.PropertyConstraintViolation;
+                            // Already closed (not by the system) or belonging to another charge point => nothing
+                            // to update, but acknowledge it so the charger drops the stop instead of resending it
+                            notApplied = transaction == null ? "UnknownTransaction"
+                                : transaction.ChargePointId != ChargePointStatus.Id ? $"BelongsTo={transaction.ChargePointId}"
+                                : "AlreadyClosed";
+                            Logger.LogWarning("StopTransaction => {0}: id={1} / chargepoint={2} / tag={3} => acknowledged without changes", notApplied, stopTransactionRequest.TransactionId, ChargePointStatus?.Id, idTag);
                         }
                     }
                     catch (Exception exp)
@@ -191,7 +203,7 @@ namespace OCPP.Core.Server
             }
 
             WriteMessageLog(ChargePointStatus?.Id, transaction?.ConnectorId, msgIn.Action,
-                JoinLogParts(LogPart("Status", stopTransactionResponse.IdTagInfo?.Status), logDetails ?? msgIn.JsonPayload), errorCode);
+                JoinLogParts(LogPart("Status", stopTransactionResponse.IdTagInfo?.Status), LogPart("NotApplied", notApplied), logDetails ?? msgIn.JsonPayload), errorCode);
             return errorCode;
         }
     }

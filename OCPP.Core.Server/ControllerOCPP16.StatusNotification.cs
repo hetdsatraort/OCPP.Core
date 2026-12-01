@@ -40,6 +40,8 @@ namespace OCPP.Core.Server
             try
             {
                 Logger.LogTrace("Processing status notification...");
+                // Unknown errorCode (e.g. "EmergencyStop") => OtherError, raw code kept in vendorErrorCode/info
+                string normalized = NormalizePayload(msgIn, NormalizeStatusNotificationPayload);
                 StatusNotificationRequest statusNotificationRequest = DeserializeMessage<StatusNotificationRequest>(msgIn);
                 Logger.LogTrace("StatusNotification => Message deserialized");
 
@@ -54,7 +56,8 @@ namespace OCPP.Core.Server
                         LogPart("Info", statusNotificationRequest.Info),
                         LogPart("VendorErrorCode", statusNotificationRequest.VendorErrorCode),
                         LogPart("VendorId", statusNotificationRequest.VendorId),
-                        LogPart("Timestamp", statusNotificationRequest.Timestamp?.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'"))),
+                        LogPart("Timestamp", statusNotificationRequest.Timestamp?.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'")),
+                        LogPart("Normalized", normalized)),
                     statusNotificationRequest.ErrorCode.ToString());
 
                 ConnectorStatusEnum newStatus = ConnectorStatusEnum.Undefined;
