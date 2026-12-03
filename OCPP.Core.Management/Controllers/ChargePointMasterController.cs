@@ -467,7 +467,9 @@ namespace OCPP.Core.Management.Controllers
         /// <summary>Most recent Faulted notifications returned per chargepoint (the count still covers all of them).</summary>
         private const int MaxFaultedEventsPerChargePoint = 50;
 
-        private const string StatusLogKeys = "Status|Info|VendorErrorCode|VendorId|Timestamp";
+        // "Normalized" must be listed: it follows Timestamp in the current layout, and an unknown key
+        // would otherwise be swallowed into the Timestamp value (=> unparseable charger time)
+        private const string StatusLogKeys = "Status|Info|VendorErrorCode|VendorId|Timestamp|Normalized";
 
         /// <summary>
         /// Pulls "Key=Value" parts out of a StatusNotification MessageLog.Result. Handles both the
@@ -544,6 +546,7 @@ namespace OCPP.Core.Management.Controllers
                         parts.TryGetValue("VendorErrorCode", out var vendorErrorCode);
                         parts.TryGetValue("VendorId", out var vendorId);
                         parts.TryGetValue("Timestamp", out var chargerTimestamp);
+                        parts.TryGetValue("Normalized", out var normalized);
                         return new
                         {
                             r.ChargePointId,
@@ -555,6 +558,7 @@ namespace OCPP.Core.Management.Controllers
                             VendorErrorCode = vendorErrorCode,
                             VendorId = vendorId,
                             ChargerTimestamp = chargerTimestamp,
+                            Normalized = normalized,
                         };
                     })
                     .Where(e => string.Equals(e.Status, "Faulted", StringComparison.OrdinalIgnoreCase))
@@ -618,7 +622,9 @@ namespace OCPP.Core.Management.Controllers
                                     errorCode = e.ErrorCode,
                                     vendorErrorCode = e.VendorErrorCode,
                                     vendorId = e.VendorId,
-                                    chargerTimestamp = e.ChargerTimestamp
+                                    chargerTimestamp = e.ChargerTimestamp,
+                                    // e.g. "errorCode 'EmergencyStop' => OtherError": what the charger really sent
+                                    normalized = e.Normalized
                                 })
                                 .ToList()
                         };
@@ -647,6 +653,277 @@ namespace OCPP.Core.Management.Controllers
             {
                 _logger.LogError(ex, "GetFaultedSummary: Error building faulted summary for last {Hours}h", hours);
                 return Ok(new { success = false, message = "Error retrieving faulted chargepoints" });
+            }
+        }
+
+        // ── Protocol issues (fault monitor, second view) ─────────────────────
+
+        /// <summary>Most recent issue rows returned per chargepoint (the counts still cover all of them).</summary>
+        private const int MaxIssueEventsPerChargePoint = 50;
+
+        /// <summary>Longest MessageLog.Result text returned per issue row (raw payloads can be large).</summary>
+        private const int MaxIssueDetailLength = 600;
+
+        /// <summary>
+        /// OCPP CALLERROR codes (1.6 + 2.x) and the server's "Unknown answer" marker, as written to
+        /// MessageLog.ErrorCode. StatusNotification also stores the charger's own errorCode there
+        /// (NoError, OtherError, … and InternalError), so for it only the server's "Rejected=…" rows count (in memory).
+        /// </summary>
+        private static readonly string[] CallErrorCodes =
+        {
+            "NotImplemented", "NotSupported", "InternalError", "ProtocolError", "SecurityError",
+            "FormationViolation", "PropertyConstraintViolation", "OccurenceConstraintViolation",
+            "OccurrenceConstraintViolation", "TypeConstraintViolation", "GenericError",
+            "MessageTypeNotSupported", "RpcFrameworkError", "Unknown answer"
+        };
+
+        /// <summary>
+        /// "NotApplied=AlreadyClosed / …" (1.6 StopTransaction) or "… | NotApplied: BelongsTo=CP-1"
+        /// (2.x TransactionEvent) — written when a transaction message was acknowledged without changes.
+        /// </summary>
+        private static readonly Regex NotAppliedRegex = new Regex(
+            @"NotApplied[=:]\s*(?<v>.+?)\s*(?=\s/\s|\s\|\s|$)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// "… / Normalized=reason 'NoLoad' => Other" (1.6 StopTransaction / StatusNotification) or
+        /// "… | Normalized: Voltage.L1 => Voltage L1; CPVoltage dropped" (1.6 MeterValues) — always the
+        /// last part of the line; individual changes are "; "-separated (ControllerOCPP16.Normalize.cs).
+        /// </summary>
+        private static readonly Regex NormalizedRegex = new Regex(
+            @"Normalized[=:]\s*(?<v>.+?)\s*$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex CallErrorDescriptionRegex = new Regex(
+            @"^CALLERROR=(?<v>.*?)(?=\s/\s|$)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private sealed class ProtocolIssueRow
+        {
+            public string ChargePointId { get; init; }
+            public int? ConnectorId { get; init; }
+            public DateTime LogTime { get; init; }
+            public string Message { get; init; }
+            public string NotApplied { get; init; }
+            public List<string> Normalized { get; init; }
+            public string ErrorCode { get; init; }
+            /// <summary>Server = we answered the charger's message with a CALLERROR; Charger = it rejected our request;
+            /// UnknownAnswer = an answer to a request we have no record of.</summary>
+            public string ErrorSource { get; init; }
+            public string ErrorDescription { get; init; }
+            public string Detail { get; init; }
+        }
+
+        private static ProtocolIssueRow ParseProtocolIssue(string chargePointId, int? connectorId, DateTime logTime,
+            string message, string result, string errorCode)
+        {
+            string notApplied = null;
+            List<string> normalized = null;
+            string errCode = null, errSource = null, errDescription = null;
+
+            if (!string.IsNullOrEmpty(result))
+            {
+                var na = NotAppliedRegex.Match(result);
+                if (na.Success) notApplied = na.Groups["v"].Value;
+
+                var nm = NormalizedRegex.Match(result);
+                if (nm.Success)
+                {
+                    normalized = nm.Groups["v"].Value
+                        .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Distinct()
+                        .ToList();
+                    if (normalized.Count == 0) normalized = null;
+                }
+            }
+
+            string code = NullIfBlank(errorCode);
+            bool isCallError = code != null && CallErrorCodes.Contains(code, StringComparer.OrdinalIgnoreCase)
+                // a regular StatusNotification row keeps the charger's errorCode (may be "InternalError", in both the
+                // old "Info=… / Status=…" and the current "Status=…" layout); only "Rejected=…" rows are CALLERRORs
+                && (message != "StatusNotification" || (result ?? string.Empty).StartsWith("Rejected=", StringComparison.Ordinal));
+            if (isCallError)
+            {
+                errCode = code;
+                if (code == "Unknown answer")
+                {
+                    errSource = "UnknownAnswer";
+                }
+                else if ((result ?? string.Empty).StartsWith("CALLERROR=", StringComparison.Ordinal))
+                {
+                    errSource = "Charger";
+                    errDescription = NullIfBlank(CallErrorDescriptionRegex.Match(result).Groups["v"].Value);
+                }
+                else
+                {
+                    errSource = "Server";
+                }
+            }
+
+            if (notApplied == null && normalized == null && errCode == null)
+                return null;
+
+            string detail = NullIfBlank(result);
+            if (detail != null && detail.Length > MaxIssueDetailLength)
+                detail = detail.Substring(0, MaxIssueDetailLength) + "…";
+
+            return new ProtocolIssueRow
+            {
+                ChargePointId = chargePointId,
+                ConnectorId = connectorId,
+                LogTime = logTime,
+                Message = message,
+                NotApplied = notApplied,
+                Normalized = normalized,
+                ErrorCode = errCode,
+                ErrorSource = errSource,
+                ErrorDescription = errDescription,
+                Detail = detail
+            };
+        }
+
+        /// <summary>
+        /// Second view of the fault monitor: everything the OCPP server accepted but could not apply, had to
+        /// rewrite, or rejected during the last <paramref name="hours"/> hours (default 48, max 720):
+        ///   • notApplied — transaction messages for an unknown / already closed / foreign transaction,
+        ///     acknowledged without changes (StopTransaction, TransactionEvent: "NotApplied")
+        ///   • normalized — non-standard 1.6 payloads rewritten before processing ("Normalized": unknown stop
+        ///     reasons, error codes, measurands, units, over-long texts)
+        ///   • error — messages answered with a CALLERROR by either side, and unknown answers
+        /// Grouped per chargepoint with the distinct issues and the newest rows.
+        ///
+        /// StatusNotification / BootNotification / Heartbeat / DataTransfer rows only exist with DbMessageLog &gt; 1.
+        /// </summary>
+        [HttpGet("protocol-issues")]
+        [Authorize]
+        public async Task<IActionResult> GetProtocolIssues([FromQuery] int hours = 48)
+        {
+            if (!IsAdmin())
+                return StatusCode((int)HttpStatusCode.Unauthorized);
+
+            if (hours < 1 || hours > MaxExportHours)
+                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxExportHours}" });
+
+            try
+            {
+                var sinceUtc = DateTime.UtcNow.AddHours(-hours);
+
+                // Narrow in SQL, then parse/confirm in memory
+                var rows = await _dbContext.MessageLogs
+                    .Where(m => m.LogTime >= sinceUtc
+                                && ((m.Result != null && (m.Result.Contains("NotApplied") || m.Result.Contains("Normalized")))
+                                    || CallErrorCodes.Contains(m.ErrorCode)))
+                    .OrderByDescending(m => m.LogTime)
+                    .Take(MaxFaultedRows + 1)
+                    .Select(m => new { m.ChargePointId, m.ConnectorId, m.LogTime, m.Message, m.Result, m.ErrorCode })
+                    .ToListAsync();
+
+                bool truncated = rows.Count > MaxFaultedRows;
+                if (truncated)
+                    rows.RemoveAt(rows.Count - 1);
+
+                var events = rows
+                    .Select(r => ParseProtocolIssue(r.ChargePointId, r.ConnectorId, r.LogTime, r.Message, r.Result, r.ErrorCode))
+                    .Where(e => e != null)
+                    .ToList();
+
+                var chargePointIds = events.Select(e => e.ChargePointId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+                var names = (await _dbContext.ChargePoints
+                        .Where(cp => chargePointIds.Contains(cp.ChargePointId))
+                        .Select(cp => new { cp.ChargePointId, cp.Name })
+                        .ToListAsync())
+                    .GroupBy(cp => cp.ChargePointId, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First().Name, StringComparer.OrdinalIgnoreCase);
+
+                var chargePoints = events
+                    .GroupBy(e => e.ChargePointId, StringComparer.OrdinalIgnoreCase)
+                    .Select(g =>
+                    {
+                        var ordered = g.OrderByDescending(e => e.LogTime).ToList();
+                        names.TryGetValue(g.Key, out var name);
+
+                        // One entry per distinct problem: a row can carry several (e.g. a NotApplied stop whose
+                        // reason was also normalized), and a normalized row lists each change separately
+                        var issues = ordered
+                            .SelectMany(e =>
+                            {
+                                var list = new List<(string kind, string label, string source, DateTime logTime, string message)>();
+                                if (e.NotApplied != null) list.Add(("notApplied", e.NotApplied, null, e.LogTime, e.Message));
+                                if (e.Normalized != null) list.AddRange(e.Normalized.Select(n => ("normalized", n, (string)null, e.LogTime, e.Message)));
+                                if (e.ErrorCode != null) list.Add(("error", e.ErrorCode, e.ErrorSource, e.LogTime, e.Message));
+                                return list;
+                            })
+                            .GroupBy(i => new { i.kind, i.label, i.source, i.message })
+                            .Select(i => new
+                            {
+                                kind = i.Key.kind,
+                                label = i.Key.label,
+                                source = i.Key.source,
+                                message = i.Key.message,
+                                count = i.Count(),
+                                lastSeen = i.Max(x => x.logTime)
+                            })
+                            .OrderBy(i => i.kind == "error" ? 0 : i.kind == "notApplied" ? 1 : 2)
+                            .ThenByDescending(i => i.count)
+                            .ThenByDescending(i => i.lastSeen)
+                            .ToList();
+
+                        return new
+                        {
+                            chargePointId = ordered[0].ChargePointId,
+                            name,
+                            count = ordered.Count,
+                            notAppliedCount = ordered.Count(e => e.NotApplied != null),
+                            normalizedCount = ordered.Count(e => e.Normalized != null),
+                            errorCount = ordered.Count(e => e.ErrorCode != null),
+                            firstSeen = ordered[^1].LogTime,
+                            lastSeen = ordered[0].LogTime,
+                            messages = ordered.Select(e => e.Message).Where(m => m != null).Distinct().OrderBy(m => m).ToList(),
+                            issues,
+                            events = ordered
+                                .Take(MaxIssueEventsPerChargePoint)
+                                .Select(e => new
+                                {
+                                    logTime = e.LogTime,
+                                    connectorId = e.ConnectorId,
+                                    message = e.Message,
+                                    notApplied = e.NotApplied,
+                                    normalized = e.Normalized,
+                                    errorCode = e.ErrorCode,
+                                    errorSource = e.ErrorSource,
+                                    errorDescription = e.ErrorDescription,
+                                    detail = e.Detail
+                                })
+                                .ToList()
+                        };
+                    })
+                    .OrderByDescending(cp => cp.errorCount)
+                    .ThenByDescending(cp => cp.count)
+                    .ThenByDescending(cp => cp.lastSeen)
+                    .ToList();
+
+                return Ok(new
+                {
+                    success = true,
+                    data = new
+                    {
+                        hours,
+                        since = sinceUtc,
+                        totalEvents = events.Count,
+                        chargePointCount = chargePoints.Count,
+                        notAppliedCount = events.Count(e => e.NotApplied != null),
+                        normalizedCount = events.Count(e => e.Normalized != null),
+                        errorCount = events.Count(e => e.ErrorCode != null),
+                        truncated,
+                        chargePoints
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "GetProtocolIssues: Error building protocol issue summary for last {Hours}h", hours);
+                return Ok(new { success = false, message = "Error retrieving protocol issues" });
             }
         }
 
