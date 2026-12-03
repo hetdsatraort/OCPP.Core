@@ -36,6 +36,8 @@ namespace OCPP.Core.Server
             StatusNotificationResponse statusNotificationResponse = new StatusNotificationResponse();
 
             int connectorId = 0;
+            // Whether the status row reached the message log (a rejected message is logged in the catch below)
+            bool statusLogged = false;
 
             try
             {
@@ -59,6 +61,7 @@ namespace OCPP.Core.Server
                         LogPart("Timestamp", statusNotificationRequest.Timestamp?.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'")),
                         LogPart("Normalized", normalized)),
                     statusNotificationRequest.ErrorCode.ToString());
+                statusLogged = true;
 
                 ConnectorStatusEnum newStatus = ConnectorStatusEnum.Undefined;
 
@@ -121,8 +124,17 @@ namespace OCPP.Core.Server
             }
             catch (Exception exp)
             {
-                Logger.LogError(exp, "StatusNotification => ChargePoint={0} / Exception: {1}", ChargePointStatus.Id, exp.Message);
+                Logger.LogError(exp, "StatusNotification => ChargePoint={0} / Exception: {1}", ChargePointStatus?.Id, exp.Message);
                 errorCode = ErrorCodes.InternalError;
+
+                // Rejected before its status row was written (e.g. still invalid after normalization) => without
+                // this the CALLERROR leaves no trace in the message log / fault monitor. Not "Status=…", so it
+                // isn't mistaken for a regular status row.
+                if (!statusLogged)
+                {
+                    WriteMessageLog(ChargePointStatus?.Id, connectorId > 0 ? connectorId : (int?)null, msgIn.Action,
+                        JoinLogParts(LogPart("Rejected", exp.Message), NonEmptyJson("Payload", msgIn.JsonPayload)), errorCode);
+                }
             }
 
             return errorCode;
