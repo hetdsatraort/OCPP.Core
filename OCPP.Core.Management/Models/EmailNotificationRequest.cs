@@ -95,4 +95,39 @@
         public string Message { get; set; } = string.Empty;
     }
 
+
+    public class  NotificationHyChargeRequest
+    {
+        public string ToEmail { get; set; } = string.Empty;
+        public string CustomerName { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public string SupportNumber { get; set; } = string.Empty;
+        public string StartDate { get; set; } = string.Empty;
+        public string EndDate { get; set; } = string.Empty;
+       
+    }
+
+    public class  NotificationHyChargeSMSRequest
+    {
+        public string PhoneNumber { get; set; } = string.Empty;
+        public string CustomerName { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public string SupportNumber { get; set; } = string.Empty;
+        public string StartDate { get; set; } = string.Empty;
+        public string EndDate { get; set; } = string.Empty;
+       
+    }
+
+    public class BulkNotificationHyChargeRequest
+    {
+        //public string ToEmail { get; set; } = string.Empty;
+        //public string CustomerName { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public string SupportNumber { get; set; } = string.Empty;
+        public string StartDate { get; set; } = string.Empty;
+        public string EndDate { get; set; } = string.Empty;
+
+    }
+
+
 }

@@ -23,6 +23,7 @@ namespace OCPP.Core.Management.Services
         Task SendIssueTicketCreatedAsync(IssueTicketCreatedEmailNotificationRequest request);
         Task SendIssueAssignedAsync(IssueAssignedEmailNotificationRequest request);
         Task SendIssueResolvedAsync(IssueResolvedEmailNotificationRequest request);
+        Task SendNotificationHyChargeAsync(NotificationHyChargeRequest request);
 
     }
 
@@ -176,6 +177,21 @@ namespace OCPP.Core.Management.Services
         }
 
 
+        public async Task SendNotificationHyChargeAsync(NotificationHyChargeRequest request)
+        {
+            // Send welcome email template
+            var mailsubject = "HyCharge Service Update: Temporary Charger Availability Disruption";
+            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "NotificationHyCharge.html");
+            var emailcontant = await File.ReadAllTextAsync(templatePath);
+            emailcontant = emailcontant.Replace("{{Reason}}", System.Net.WebUtility.HtmlEncode(request.Reason));
+            emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
+            emailcontant = emailcontant.Replace("{{SupportNumber}}", System.Net.WebUtility.HtmlEncode(request.SupportNumber));
+            emailcontant = emailcontant.Replace("{{StartDate}}", System.Net.WebUtility.HtmlEncode(request.StartDate));
+            emailcontant = emailcontant.Replace("{{EndDate}}", System.Net.WebUtility.HtmlEncode(request.EndDate));
+             
+
+            await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
+        }
 
     }
 }
