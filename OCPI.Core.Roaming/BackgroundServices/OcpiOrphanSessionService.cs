@@ -44,6 +44,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
         private readonly IConfiguration _configuration;
         private readonly IOcpiEndpointCache _endpointCache;
         private readonly OcpiPartnerThrottle _throttle;
+        private readonly MirrorModeGate _mirrorGate;
         private readonly TimeSpan _checkInterval;
         private readonly TimeSpan _orphanTimeout;
         private readonly TimeSpan _disconnectedSessionTimeout;
@@ -82,6 +83,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
         {
             _scopeFactory = scopeFactory;
             _logger = new PausableLogger<OcpiOrphanSessionService>(logger, configuration, "OCPI:PauseOrphanSessionLogging");
+            _mirrorGate = new MirrorModeGate(scopeFactory, logger, "OcpiOrphanSessionService");
             _configuration = configuration;
             _endpointCache = endpointCache;
             _throttle = throttle;
@@ -115,10 +117,15 @@ namespace OCPI.Core.Roaming.BackgroundServices
             {
                 try
                 {
-                    // CPO role: manage sessions hosted at OUR chargers
-                    await ProcessSessionsAsync(stoppingToken);
-                    // eMSP role: manage sessions our users have at partner CPO stations
-                    await ProcessPartnerSessionsAsync(stoppingToken);
+                    // While the database mirrors legacy, its transactions, connector statuses and
+                    // wallets belong to the legacy system: no closing, billing or pushing from here.
+                    if (!await _mirrorGate.IsPausedAsync(stoppingToken))
+                    {
+                        // CPO role: manage sessions hosted at OUR chargers
+                        await ProcessSessionsAsync(stoppingToken);
+                        // eMSP role: manage sessions our users have at partner CPO stations
+                        await ProcessPartnerSessionsAsync(stoppingToken);
+                    }
                 }
                 catch (OperationCanceledException)
                 {

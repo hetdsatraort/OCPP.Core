@@ -38,6 +38,7 @@ using Microsoft.OpenApi.Models;
 using OCPP.Core.Database;
 using OCPP.Core.Management.Services;
 using OCPP.Core.Management.Services.Invoice;
+using OCPP.Core.Management.Services.LegacySync;
 using QuestPDF.Infrastructure;
 
 namespace OCPP.Core.Management
@@ -177,7 +178,12 @@ namespace OCPP.Core.Management
 
             // Sync all gun statuses periodically (configurable via GunStatus:CheckIntervalSeconds)
             services.AddHostedService<GunStatusService>();
-            
+
+            // Legacy (pre-migration prod) → this database sync; off unless LegacySync:Enabled = true.
+            // Manual only: a run happens only when an operator calls api/LegacySync. There is no schedule.
+            services.Configure<LegacySyncOptions>(Configuration.GetSection(LegacySyncOptions.SectionName));
+            services.AddSingleton<LegacySyncRunner>();
+
             services.AddSwaggerGen(c =>
             {
                 c.SwaggerDoc("v1", new OpenApiInfo

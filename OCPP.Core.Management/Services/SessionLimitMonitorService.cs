@@ -3,8 +3,10 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using OCPP.Core.Database;
 
 namespace OCPP.Core.Management.Services
 {
@@ -18,16 +20,21 @@ namespace OCPP.Core.Management.Services
         private readonly ILogger<SessionLimitMonitorService> _logger;
         private readonly IConfiguration _configuration;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly IServiceScopeFactory _scopeFactory;
         private readonly TimeSpan _checkInterval;
+        private readonly MirrorModeGate _mirrorGate;
 
         public SessionLimitMonitorService(
             ILogger<SessionLimitMonitorService> logger,
             IConfiguration configuration,
-            IHttpClientFactory httpClientFactory)
+            IHttpClientFactory httpClientFactory,
+            IServiceScopeFactory scopeFactory)
         {
             _logger = new PausableLogger<SessionLimitMonitorService>(logger, configuration, "SessionLimits:PauseLogging");
             _configuration = configuration;
             _httpClientFactory = httpClientFactory;
+            _scopeFactory = scopeFactory;
+            _mirrorGate = new MirrorModeGate(scopeFactory, logger, "SessionLimitMonitorService");
 
             // Get check interval from configuration, default to 30 secs
             var intervalSeconds = _configuration.GetValue<int>("SessionLimits:CheckIntervalSeconds", 30);
@@ -53,7 +60,10 @@ namespace OCPP.Core.Management.Services
                 {
                     try
                     {
-                        await CheckSessionLimits(stoppingToken);
+                        // While this database mirrors legacy, its active sessions belong to chargers
+                        // connected to the legacy server: never stale-close or limit-stop them here.
+                        if (!await _mirrorGate.IsPausedAsync(stoppingToken))
+                            await CheckSessionLimits(stoppingToken);
                     }
                     catch (Exception ex)
                     {

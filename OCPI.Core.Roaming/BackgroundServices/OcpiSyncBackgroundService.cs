@@ -35,6 +35,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
         private readonly IConfiguration _configuration;
         private readonly IOcpiEndpointCache _endpointCache;
         private readonly TimeSpan _syncInterval;
+        private readonly MirrorModeGate _mirrorGate;
 
         // A partner with a hard daily request quota (e.g. Numocity: 200/day) can have its entire
         // budget consumed by ONE round if a never-synced (LastSyncOn == null) pull is left fully
@@ -75,6 +76,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
             _logger        = new PausableLogger<OcpiSyncBackgroundService>(logger, configuration, "OCPI:PauseSyncLogging");
             _configuration = configuration;
             _endpointCache = endpointCache;
+            _mirrorGate    = new MirrorModeGate(services.GetRequiredService<IServiceScopeFactory>(), logger, "OcpiSyncBackgroundService");
 
             var intervalMinutes = configuration.GetValue<int>("OCPI:SyncIntervalMinutes", 5);
             _syncInterval = TimeSpan.FromMinutes(intervalMinutes);
@@ -97,7 +99,10 @@ namespace OCPI.Core.Roaming.BackgroundServices
             {
                 try
                 {
-                    await PerformSyncRoundAsync(stoppingToken);
+                    // While the database mirrors legacy, don't publish its locations, sessions or
+                    // EVSE statuses to partners. A sync round triggered from the admin API still runs.
+                    if (!await _mirrorGate.IsPausedAsync(stoppingToken))
+                        await PerformSyncRoundAsync(stoppingToken);
                 }
                 catch (OperationCanceledException)
                 {
