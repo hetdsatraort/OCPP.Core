@@ -188,12 +188,12 @@ namespace OCPP.Core.Management.Controllers
         [HttpPost("notification-sendsms")]
         public async Task<IActionResult> NotificationSMS([FromBody] NotificationHyChargeSMSRequest request)
         {
-            await SendnotificationSms(request);
+            var sent = await SendnotificationSms(request);
 
             return Ok(new EmailResponse
             {
-                Success = true,
-                Message = "Notification SMS sent successfully."
+                Success = sent,
+                Message = sent ? "Notification SMS sent successfully." : "Failed to send notification SMS."
             });
         }
 
@@ -274,21 +274,27 @@ namespace OCPP.Core.Management.Controllers
                 return BadRequest("Invalid notification request.");
             }
 
-            // Get all active customers
-            var customers = await _dbContext.Users.Where(u => u.Active == 1 && !string.IsNullOrEmpty(u.EMailID))
+            // Get all active customers that have a phone number
+            var activeUsers = await _dbContext.Users
+                .Where(u => u.Active == 1 && u.PhoneNumber != null && u.PhoneNumber.Trim() != "")
                 .Select(u => new
                 {
-                    u.EMailID,
                     u.FirstName,
                     u.PhoneNumber
                 }).ToListAsync();
+
+            // One SMS per phone number, even if several accounts share it
+            var customers = activeUsers
+                .GroupBy(u => u.PhoneNumber.Trim())
+                .Select(g => new { PhoneNumber = g.Key, g.First().FirstName })
+                .ToList();
 
             if (!customers.Any())
             {
                 return NotFound(new EmailResponse
                 {
                     Success = false,
-                    Message = "No active customers with email addresses found."
+                    Message = "No active customers with phone numbers found."
                 });
             }
 
@@ -297,32 +303,24 @@ namespace OCPP.Core.Management.Controllers
 
             foreach (var customer in customers)
             {
-                try
+                var notificationRequest = new NotificationHyChargeSMSRequest
                 {
-                    var notificationRequest = new NotificationHyChargeSMSRequest
-                    {
-                        PhoneNumber = customer.PhoneNumber,
-                        CustomerName = customer.FirstName,
-                        Reason = request.Reason,
-                        SupportNumber = request.SupportNumber,
-                        StartDate = request.StartDate,
-                        EndDate = request.EndDate
-                    };
+                    PhoneNumber = customer.PhoneNumber,
+                    CustomerName = customer.FirstName,
+                    Reason = request.Reason,
+                    SupportNumber = request.SupportNumber,
+                    StartDate = request.StartDate,
+                    EndDate = request.EndDate
+                };
 
-                    //await _emailNotificationServices.SendNotificationHyChargeAsync(notificationRequest);
-
-                    await SendnotificationSms(notificationRequest);
-
+                // SendnotificationSms logs its own errors and returns false on failure
+                if (await SendnotificationSms(notificationRequest))
+                {
                     successCount++;
                 }
-                catch (Exception ex)
+                else
                 {
                     failedCount++;
-
-                    // Log email sending failure
-                    _logger.LogError(ex,
-                        "Failed to send notification email to {Email}",
-                        customer.EMailID);
                 }
             }
 
@@ -337,8 +335,17 @@ namespace OCPP.Core.Management.Controllers
 
 
 
-        private async Task SendnotificationSms(NotificationHyChargeSMSRequest request)
+        /// <summary>
+        /// Sends the maintenance SMS. Returns true only if the SMS gateway accepted the request.
+        /// </summary>
+        private async Task<bool> SendnotificationSms(NotificationHyChargeSMSRequest request)
         {
+            if (string.IsNullOrWhiteSpace(request?.PhoneNumber))
+            {
+                _logger.LogWarning("Skipping HyCharge maintenance SMS: no phone number");
+                return false;
+            }
+
             try
             {
                 // Get SMS API configuration
@@ -401,22 +408,20 @@ namespace OCPP.Core.Management.Controllers
                     _logger.LogInformation("HyCharge maintenance SMS sent successfully to {Mobile}. Response: {Response}",
                         countryCode + mobile,
                         responseContent);
-                }
-                else
-                {
-                    _logger.LogError("Failed to send maintenance SMS to {Mobile}. Status: {StatusCode}, Response: {Response}",
-                        countryCode + mobile,
-                        response.StatusCode,
-                        responseContent);
+                    return true;
                 }
 
+                _logger.LogError("Failed to send maintenance SMS to {Mobile}. Status: {StatusCode}, Response: {Response}",
+                    countryCode + mobile,
+                    response.StatusCode,
+                    responseContent);
+                return false;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error sending HyCharge maintenance SMS to" + request.PhoneNumber);
-                 
+                _logger.LogError(ex, "Error sending HyCharge maintenance SMS to {Mobile}", request.PhoneNumber);
+                return false;
             }
-
         }
 
 
