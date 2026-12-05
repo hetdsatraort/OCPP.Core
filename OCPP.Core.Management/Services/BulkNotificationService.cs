@@ -9,6 +9,7 @@ using OCPP.Core.Management.Models;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -256,7 +257,8 @@ namespace OCPP.Core.Management.Services
     /// Runs queued bulk notification jobs one at a time, outside the HTTP request, so a client
     /// timeout or retry has no effect on the send.
     /// Settings (all optional, section "BulkNotification"):
-    ///   EmailDelayMs (default 2100: stays under Office 365's 30 messages/minute limit)
+    ///   EmailDelayMs (default 2100: one email every 2.1 s, ~28/minute, just under Office 365's
+    ///                 30 messages/minute per mailbox. Lowering it risks the mailbox being blocked from sending.)
     ///   SmsDelayMs (default 100)
     ///   MaxConsecutiveFailures (default 25: stops the job, e.g. on bad SMTP/SMS credentials)
     /// </summary>
@@ -380,6 +382,9 @@ namespace OCPP.Core.Management.Services
             {
                 ct.ThrowIfCancellationRequested();
                 var (email, name) = recipients[i];
+                // Pace from the START of each send, so the SMTP round-trip counts toward the gap
+                // (one email every EmailDelayMs, instead of send time + EmailDelayMs)
+                var sendStarted = Stopwatch.GetTimestamp();
 
                 try
                 {
@@ -414,7 +419,11 @@ namespace OCPP.Core.Management.Services
 
                 if (i < recipients.Count - 1)
                 {
-                    await Task.Delay(delay, ct);
+                    var wait = delay - Stopwatch.GetElapsedTime(sendStarted);
+                    if (wait > TimeSpan.Zero)
+                    {
+                        await Task.Delay(wait, ct);
+                    }
                 }
             }
 
