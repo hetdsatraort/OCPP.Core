@@ -102,6 +102,8 @@ namespace OCPP.Core.Management.Services
                 _logger.LogInformation("Sending HyCharge maintenance SMS to {Mobile}", CountryCode + mobile);
 
                 var httpClient = _httpClientFactory.CreateClient();
+                // Don't let one slow gateway call stall a bulk run (HttpClient default is 100 s)
+                httpClient.Timeout = TimeSpan.FromSeconds(_configuration.GetValue("BulkNotification:SmsTimeoutSeconds", 30));
                 using var response = await httpClient.SendAsync(httpRequest, cancellationToken);
                 var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
 

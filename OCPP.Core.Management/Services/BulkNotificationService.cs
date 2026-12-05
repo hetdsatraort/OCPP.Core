@@ -62,6 +62,7 @@ namespace OCPP.Core.Management.Services
         private int _sent;
         private int _failed;
         private int _skipped;
+        private int _excluded;
         private string _message = "Waiting to start.";
 
         public BulkNotificationState State { get { lock (_sync) { return _state; } } }
@@ -88,13 +89,16 @@ namespace OCPP.Core.Management.Services
             }
         }
 
-        public void SetRecipients(int total, int skipped)
+        public void SetRecipients(int total, int skipped, int excluded = 0)
         {
             lock (_sync)
             {
                 _total = total;
                 _skipped += skipped;
-                _message = $"Sending to {total} recipients.";
+                _excluded = excluded;
+                _message = excluded > 0
+                    ? $"Sending to {total} recipients ({excluded} excluded as already attempted)."
+                    : $"Sending to {total} recipients.";
             }
         }
 
@@ -154,6 +158,7 @@ namespace OCPP.Core.Management.Services
                     Sent = _sent,
                     Failed = _failed,
                     Skipped = _skipped,
+                    Excluded = _excluded,
                     Message = _message
                 };
             }
@@ -176,6 +181,8 @@ namespace OCPP.Core.Management.Services
         public int Failed { get; set; }
         /// <summary>Active customers not attempted because their email/phone number is invalid.</summary>
         public int Skipped { get; set; }
+        /// <summary>TEMP: numbers left out because they were passed in ExcludePhoneNumbers (already attempted).</summary>
+        public int Excluded { get; set; }
         public string Message { get; set; } = string.Empty;
     }
 
@@ -308,7 +315,10 @@ namespace OCPP.Core.Management.Services
 
                 var status = job.ToStatus();
                 var state = result == null ? BulkNotificationState.Completed : BulkNotificationState.Failed;
-                job.Finish(state, result ?? $"Finished. Sent: {status.Sent}, Failed: {status.Failed}, Skipped: {status.Skipped}.");
+                var summary = job.Type == BulkNotificationType.Sms && job.Request.DryRun
+                    ? $"DRY RUN, nothing sent. Would send: {status.Total}, Excluded (already attempted): {status.Excluded}, Skipped (invalid number): {status.Skipped}."
+                    : $"Finished. Sent: {status.Sent}, Failed: {status.Failed}, Skipped: {status.Skipped}, Excluded: {status.Excluded}.";
+                job.Finish(state, result ?? summary);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -422,10 +432,21 @@ namespace OCPP.Core.Management.Services
                 .Select(u => new { u.PhoneNumber, u.FirstName })
                 .ToListAsync(ct);
 
+            // TEMP: numbers already attempted in an earlier (stopped) run, normalised the same way as the recipients
+            var alreadyAttempted = new HashSet<string>();
+            foreach (var number in job.Request.ExcludePhoneNumbers ?? new List<string>())
+            {
+                if (PhoneNumberHelper.TryNormalizeIndianMobile(number, out var excludedMobile))
+                {
+                    alreadyAttempted.Add(excludedMobile);
+                }
+            }
+
             // One SMS per mobile number (after normalising "+91 98765 43210" and "9876543210" to the same number)
             var recipients = new List<(string Mobile, string Name)>();
             var seen = new HashSet<string>();
             var invalid = 0;
+            var excluded = 0;
             foreach (var u in users)
             {
                 if (!PhoneNumberHelper.TryNormalizeIndianMobile(u.PhoneNumber, out var mobile))
@@ -433,54 +454,87 @@ namespace OCPP.Core.Management.Services
                     invalid++;
                     continue;
                 }
-                if (seen.Add(mobile))
+                if (!seen.Add(mobile))
                 {
-                    recipients.Add((mobile, u.FirstName));
+                    continue;
                 }
+                if (alreadyAttempted.Contains(mobile))
+                {
+                    excluded++;
+                    continue;
+                }
+                recipients.Add((mobile, u.FirstName));
             }
 
-            job.SetRecipients(recipients.Count, invalid);
+            job.SetRecipients(recipients.Count, invalid, excluded);
 
+            var parallelism = Math.Clamp(job.Request.Parallelism, 1, 10);
             var delay = TimeSpan.FromMilliseconds(_configuration.GetValue("BulkNotification:SmsDelayMs", 100));
             var maxConsecutiveFailures = _configuration.GetValue("BulkNotification:MaxConsecutiveFailures", 25);
-            var consecutiveFailures = 0;
 
-            for (var i = 0; i < recipients.Count; i++)
+            _logger.LogInformation(
+                "Bulk job {JobId}: {Count} SMS to send, {Excluded} excluded as already attempted ({ExcludeListSize} numbers in exclude list), {Invalid} invalid numbers, parallelism {Parallelism}",
+                job.Id, recipients.Count, excluded, alreadyAttempted.Count, invalid, parallelism);
+
+            if (job.Request.DryRun)
             {
-                ct.ThrowIfCancellationRequested();
-                var (mobile, name) = recipients[i];
+                return null; // RunJobAsync reports it as a dry run; nothing is sent
+            }
 
-                var result = await smsService.SendAsync(new NotificationHyChargeSMSRequest
-                {
-                    PhoneNumber = mobile,
-                    CustomerName = name,
-                    Reason = job.Request.Reason,
-                    SupportNumber = job.Request.SupportNumber,
-                    StartDate = job.Request.StartDate,
-                    EndDate = job.Request.EndDate
-                }, ct);
+            var failureLock = new object();
+            var consecutiveFailures = 0;
+            var tooManyFailures = false;
 
-                if (result == SmsSendResult.Sent)
-                {
-                    job.RecordSent();
-                    consecutiveFailures = 0;
-                }
-                else
-                {
-                    job.RecordFailed();
-                    consecutiveFailures++;
+            // Lets the job stop itself (too many failures) without being mistaken for a user cancel
+            using var abort = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-                    if (consecutiveFailures >= maxConsecutiveFailures)
+            try
+            {
+                await Parallel.ForEachAsync(
+                    recipients,
+                    new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = abort.Token },
+                    async (recipient, token) =>
                     {
-                        return $"Stopped after {consecutiveFailures} failures in a row. " +
-                               $"{recipients.Count - i - 1} recipients were not attempted. Check the SMS gateway settings and logs before re-running.";
-                    }
-                }
+                        var result = await smsService.SendAsync(new NotificationHyChargeSMSRequest
+                        {
+                            PhoneNumber = recipient.Mobile,
+                            CustomerName = recipient.Name,
+                            Reason = job.Request.Reason,
+                            SupportNumber = job.Request.SupportNumber,
+                            StartDate = job.Request.StartDate,
+                            EndDate = job.Request.EndDate
+                        }, token);
 
-                if (i < recipients.Count - 1)
-                {
-                    await Task.Delay(delay, ct);
-                }
+                        if (result == SmsSendResult.Sent)
+                        {
+                            job.RecordSent();
+                            lock (failureLock) { consecutiveFailures = 0; }
+                        }
+                        else
+                        {
+                            job.RecordFailed();
+                            lock (failureLock)
+                            {
+                                consecutiveFailures++;
+                                if (consecutiveFailures >= maxConsecutiveFailures && !tooManyFailures)
+                                {
+                                    tooManyFailures = true;
+                                    abort.Cancel();
+                                }
+                            }
+                        }
+
+                        if (delay > TimeSpan.Zero)
+                        {
+                            await Task.Delay(delay, token);
+                        }
+                    });
+            }
+            catch (OperationCanceledException) when (tooManyFailures && !ct.IsCancellationRequested)
+            {
+                var status = job.ToStatus();
+                return $"Stopped after {maxConsecutiveFailures} failures in a row. " +
+                       $"{status.Total - status.Processed} recipients were not attempted. Check the SMS gateway settings and logs before re-running.";
             }
 
             return null;
