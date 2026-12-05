@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using OCPP.Core.Database;
 using OCPP.Core.Management.Models;
+using System;
 using System.IO;
 using System.Threading.Tasks;
 using static OCPP.Core.Management.Services.EmailNotificationServices;
@@ -49,7 +50,7 @@ namespace OCPP.Core.Management.Services
         {
             // Send welcome email template
             var mailsubject = "Welcome to HyCharge ⚡";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Sign_Up_Confirmation.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Sign_Up_Confirmation.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
             //emailcontant = emailcontant.Replace("\"", "\\\"");
@@ -62,7 +63,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendForgotPasswordAsync(ForgotPasswordEmailNotificationRequest request)
         {
             var mailsubject = "Reset your HyCharge password";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Forgot_Password.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Forgot_Password.html");
 
             var emailcontant = await File.ReadAllTextAsync(templatePath);
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -76,7 +77,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendLoginAlertAsync(LoginAlertEmailNotificationRequest request)
         {
             var mailsubject = "New login to your HyCharge account";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Login_Alert.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Login_Alert.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -89,7 +90,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendChargingSessionSummaryAsync(ChargingSessionSummaryEmailNotificationRequest request)
         {
             var mailsubject = "Your charging session summary ⚡";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Charging_Session_Summary.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Charging_Session_Summary.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -109,7 +110,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendWalletRechargeConfirmationAsync(WalletRechargeEmailNotificationRequest request)
         {
             var mailsubject = "Your wallet has been recharged successfully";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Wallet_Recharge_Confirmation.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Wallet_Recharge_Confirmation.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -123,7 +124,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendPaymentDeductedAsync(PaymentDeductedEmailNotificationRequest request)
         {
             var mailsubject = "Payment confirmation for your charging session";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Payment_Deducted(Charging Session).html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Payment_Deducted(Charging Session).html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -140,7 +141,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendIssueTicketCreatedAsync(IssueTicketCreatedEmailNotificationRequest request)
         {
             var mailsubject = $"We've received your issue – Ticket {request.TicketID}";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Issue_Ticket_Created.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Issue_Ticket_Created.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -153,7 +154,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendIssueAssignedAsync(IssueAssignedEmailNotificationRequest request)
         {
             var mailsubject = $"Your issue is being reviewed – Ticket {request.TicketID}";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Issue_Assigned.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Issue_Assigned.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -165,7 +166,7 @@ namespace OCPP.Core.Management.Services
         public async Task SendIssueResolvedAsync(IssueResolvedEmailNotificationRequest request)
         {
             var mailsubject = $"Your issue has been resolved – Ticket {request.TicketID}";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "Issue_Resolved.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "Issue_Resolved.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
 
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
@@ -182,7 +183,7 @@ namespace OCPP.Core.Management.Services
             // Send welcome email template
             //var mailsubject = "HyCharge Service Update: Temporary Charger Availability Disruption";
             var mailsubject = "HyCharge Service Update | Scheduled Software Upgrades";
-            var templatePath = Path.Combine(Directory.GetCurrentDirectory(), "EmailTemplate", "NotificationHyCharge.html");
+            var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "NotificationHyCharge.html");
             var emailcontant = await File.ReadAllTextAsync(templatePath);
             //emailcontant = emailcontant.Replace("{{Reason}}", System.Net.WebUtility.HtmlEncode(request.Reason));
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
