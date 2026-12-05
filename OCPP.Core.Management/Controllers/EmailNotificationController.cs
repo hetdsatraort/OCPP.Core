@@ -183,7 +183,20 @@ namespace OCPP.Core.Management.Controllers
                 Message = "Notification email sent successfully."
             });
         }
-        
+
+
+        [HttpPost("notification-sendsms")]
+        public async Task<IActionResult> NotificationSMS([FromBody] NotificationHyChargeSMSRequest request)
+        {
+            await SendnotificationSms(request);
+
+            return Ok(new EmailResponse
+            {
+                Success = true,
+                Message = "Notification SMS sent successfully."
+            });
+        }
+
 
         [HttpPost("BulkCustomerNotification-sendemail")]
         public async Task<IActionResult> BulkCustomerNotification([FromBody] BulkNotificationHyChargeRequest request)
