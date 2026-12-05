@@ -100,8 +100,8 @@ namespace OCPP.Core.Management.Services
 
     /// <summary>
     /// Sends many emails over one SMTP connection (connect + authenticate once instead of per email).
-    /// If a send fails the connection is dropped and re-opened for the next recipient. A failed
-    /// recipient is never retried, so nobody can get the same email twice.
+    /// If a send fails the connection is dropped and re-opened for the next message. A message the
+    /// server may have accepted is never retried, so nobody can get the same email twice.
     /// </summary>
     public sealed class SmtpBulkSender : IAsyncDisposable
     {
@@ -127,13 +127,7 @@ namespace OCPP.Core.Management.Services
 
             try
             {
-                if (_smtp == null || !_smtp.IsConnected || !_smtp.IsAuthenticated)
-                {
-                    await ResetAsync();
-                    _smtp = new SmtpClient();
-                    await _smtp.ConnectAsync(_host, _port, SecureSocketOptions.StartTls, cancellationToken);
-                    await _smtp.AuthenticateAsync(_senderEmail, _password, cancellationToken);
-                }
+                await EnsureConnectedAsync(cancellationToken);
 
                 var response = await _smtp.SendAsync(message, cancellationToken);
                 _logger.LogInformation("Bulk email sent to {Email}. SMTP response: {Response}", toEmail, response);
@@ -143,6 +137,57 @@ namespace OCPP.Core.Management.Services
                 // Connection may be in an unknown state; open a fresh one for the next recipient
                 await ResetAsync();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Sends ONE message to several people as blind copies. Recipients are passed only in the SMTP
+        /// envelope (RCPT TO), never in a header, so nobody can see who else got it - there is no Bcc
+        /// header to leak. The visible To: is HyCharge's own address; because it is not in the envelope,
+        /// HyCharge's mailbox does not receive copies. Counts as one message toward Office 365's
+        /// 30-messages-per-minute limit (and one recipient each toward the 10,000-per-day limit).
+        /// If the server refuses one address the whole message is not sent and an SmtpCommandException
+        /// (ErrorCode RecipientNotAccepted, Mailbox = that address) is thrown.
+        /// </summary>
+        public async Task SendBccBatchAsync(System.Collections.Generic.IReadOnlyCollection<string> bccEmails, string subject, string htmlBody, System.Threading.CancellationToken cancellationToken)
+        {
+            var from = new MailboxAddress("HyCharge", _senderEmail);
+
+            var message = new MimeMessage();
+            message.From.Add(from);
+            message.To.Add(new MailboxAddress("HyCharge", _senderEmail));
+            message.Subject = subject;
+            message.Body = new BodyBuilder { HtmlBody = htmlBody }.ToMessageBody();
+
+            var envelopeRecipients = new System.Collections.Generic.List<MailboxAddress>();
+            foreach (var email in bccEmails)
+            {
+                envelopeRecipients.Add(MailboxAddress.Parse(email));
+            }
+
+            try
+            {
+                await EnsureConnectedAsync(cancellationToken);
+
+                var response = await _smtp.SendAsync(message, from, envelopeRecipients, cancellationToken);
+                _logger.LogInformation("Bulk email (BCC batch of {Count}) sent to {Emails}. SMTP response: {Response}",
+                    envelopeRecipients.Count, string.Join(", ", bccEmails), response);
+            }
+            catch
+            {
+                await ResetAsync();
+                throw;
+            }
+        }
+
+        private async Task EnsureConnectedAsync(System.Threading.CancellationToken cancellationToken)
+        {
+            if (_smtp == null || !_smtp.IsConnected || !_smtp.IsAuthenticated)
+            {
+                await ResetAsync();
+                _smtp = new SmtpClient();
+                await _smtp.ConnectAsync(_host, _port, SecureSocketOptions.StartTls, cancellationToken);
+                await _smtp.AuthenticateAsync(_senderEmail, _password, cancellationToken);
             }
         }
 

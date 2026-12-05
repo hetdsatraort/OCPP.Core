@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using MailKit.Net.Smtp;
 using MimeKit;
 using OCPP.Core.Database;
 using OCPP.Core.Management.Models;
@@ -103,8 +104,8 @@ namespace OCPP.Core.Management.Services
             }
         }
 
-        public void RecordSent() { lock (_sync) { _sent++; } }
-        public void RecordFailed() { lock (_sync) { _failed++; } }
+        public void RecordSent(int count = 1) { lock (_sync) { _sent += count; } }
+        public void RecordFailed(int count = 1) { lock (_sync) { _failed += count; } }
 
         public void Finish(BulkNotificationState state, string message)
         {
@@ -257,7 +258,9 @@ namespace OCPP.Core.Management.Services
     /// Runs queued bulk notification jobs one at a time, outside the HTTP request, so a client
     /// timeout or retry has no effect on the send.
     /// Settings (all optional, section "BulkNotification"):
-    ///   EmailDelayMs (default 2100: one email every 2.1 s, ~28/minute, just under Office 365's
+    ///   EmailBccBatchSize (default 10, max 50: customers per message as blind copies, with a
+    ///                 "Dear Customer" greeting. 1 = one personal "Dear {Name}" email each.)
+    ///   EmailDelayMs (default 2100: one SMTP message every 2.1 s, ~28/minute, just under Office 365's
     ///                 30 messages/minute per mailbox. Lowering it risks the mailbox being blocked from sending.)
     ///   SmsDelayMs (default 100)
     ///   MaxConsecutiveFailures (default 25: stops the job, e.g. on bad SMTP/SMS credentials)
@@ -372,57 +375,110 @@ namespace OCPP.Core.Management.Services
 
             job.SetRecipients(recipients.Count, invalid);
 
-            var delay = TimeSpan.FromMilliseconds(_configuration.GetValue("BulkNotification:EmailDelayMs", 2100));
+            // Customers per SMTP message, as blind copies. 1 = one personal email each ("Dear {Name}").
+            var batchSize = Math.Clamp(_configuration.GetValue("BulkNotification:EmailBccBatchSize", 10), 1, 50);
+            var interval = TimeSpan.FromMilliseconds(_configuration.GetValue("BulkNotification:EmailDelayMs", 2100));
             var maxConsecutiveFailures = _configuration.GetValue("BulkNotification:MaxConsecutiveFailures", 25);
             var consecutiveFailures = 0;
 
-            await using var sender = new SmtpBulkSender(_configuration, _logger);
-
-            for (var i = 0; i < recipients.Count; i++)
+            // Everyone in a batch gets the same message, so the greeting can't use their name
+            string sharedSubject = null;
+            string sharedHtml = null;
+            if (batchSize > 1)
             {
-                ct.ThrowIfCancellationRequested();
-                var (email, name) = recipients[i];
-                // Pace from the START of each send, so the SMTP round-trip counts toward the gap
-                // (one email every EmailDelayMs, instead of send time + EmailDelayMs)
-                var sendStarted = Stopwatch.GetTimestamp();
-
-                try
+                (sharedSubject, sharedHtml) = await emailService.BuildNotificationHyChargeAsync(new NotificationHyChargeRequest
                 {
-                    var (subject, html) = await emailService.BuildNotificationHyChargeAsync(new NotificationHyChargeRequest
+                    CustomerName = "Customer",
+                    StartDate = job.Request.StartDate,
+                    EndDate = job.Request.EndDate
+                });
+            }
+
+            var batches = recipients.Chunk(batchSize).ToList();
+            _logger.LogInformation(
+                "Bulk job {JobId}: {Count} emails to send as {Messages} messages of up to {BatchSize} recipients (BCC), one message every {IntervalMs} ms",
+                job.Id, recipients.Count, batches.Count, batchSize, (int)interval.TotalMilliseconds);
+
+            await using var sender = new SmtpBulkSender(_configuration, _logger);
+            long? lastSendStarted = null;
+
+            for (var b = 0; b < batches.Count; b++)
+            {
+                var pending = batches[b].ToList();
+
+                while (pending.Count > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    // Pace from the START of each message (one SMTP message every EmailDelayMs), so the
+                    // round-trip counts toward the gap. Office 365 limits messages per minute, not recipients.
+                    if (lastSendStarted.HasValue)
                     {
-                        ToEmail = email,
-                        CustomerName = name,
-                        StartDate = job.Request.StartDate,
-                        EndDate = job.Request.EndDate
-                    });
-
-                    await sender.SendAsync(email, subject, html, ct);
-                    job.RecordSent();
-                    consecutiveFailures = 0;
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    job.RecordFailed();
-                    consecutiveFailures++;
-                    _logger.LogError(ex, "Bulk job {JobId}: failed to send notification email to {Email}", job.Id, email);
-
-                    if (consecutiveFailures >= maxConsecutiveFailures)
-                    {
-                        return $"Stopped after {consecutiveFailures} failures in a row (last error: {ex.Message}). " +
-                               $"{recipients.Count - i - 1} recipients were not attempted. Check SMTP settings before re-running.";
+                        var wait = interval - Stopwatch.GetElapsedTime(lastSendStarted.Value);
+                        if (wait > TimeSpan.Zero)
+                        {
+                            await Task.Delay(wait, ct);
+                        }
                     }
-                }
+                    lastSendStarted = Stopwatch.GetTimestamp();
 
-                if (i < recipients.Count - 1)
-                {
-                    var wait = delay - Stopwatch.GetElapsedTime(sendStarted);
-                    if (wait > TimeSpan.Zero)
+                    var emails = pending.Select(p => p.Email).ToList();
+                    _logger.LogInformation("Bulk job {JobId}: sending notification email to {Emails}", job.Id, string.Join(", ", emails));
+
+                    try
                     {
-                        await Task.Delay(wait, ct);
+                        if (batchSize == 1)
+                        {
+                            var (subject, html) = await emailService.BuildNotificationHyChargeAsync(new NotificationHyChargeRequest
+                            {
+                                ToEmail = pending[0].Email,
+                                CustomerName = pending[0].Name,
+                                StartDate = job.Request.StartDate,
+                                EndDate = job.Request.EndDate
+                            });
+                            await sender.SendAsync(pending[0].Email, subject, html, ct);
+                        }
+                        else
+                        {
+                            await sender.SendBccBatchAsync(emails, sharedSubject, sharedHtml, ct);
+                        }
+
+                        job.RecordSent(pending.Count);
+                        consecutiveFailures = 0;
+                        pending.Clear();
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (SmtpCommandException ex) when (
+                        ex.ErrorCode == SmtpErrorCode.RecipientNotAccepted
+                        && pending.Count > 1
+                        && ex.Mailbox != null
+                        && pending.Any(p => string.Equals(p.Email, ex.Mailbox.Address, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // The server refused one address at RCPT TO, before the message itself was sent,
+                        // so nobody in this batch got it. Drop that address and send the rest again.
+                        var refused = pending.First(p => string.Equals(p.Email, ex.Mailbox.Address, StringComparison.OrdinalIgnoreCase));
+                        pending.Remove(refused);
+                        job.RecordFailed(1);
+                        _logger.LogWarning("Bulk job {JobId}: mail server refused {Email} ({Error}); re-sending the other {Count} in its batch without it",
+                            job.Id, refused.Email, ex.Message, pending.Count);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The message may or may not have gone out, so it is not retried (no duplicates)
+                        job.RecordFailed(pending.Count);
+                        consecutiveFailures++;
+                        _logger.LogError(ex, "Bulk job {JobId}: failed to send notification email to {Emails}", job.Id, string.Join(", ", emails));
+                        pending.Clear();
+
+                        if (consecutiveFailures >= maxConsecutiveFailures)
+                        {
+                            var notAttempted = batches.Skip(b + 1).Sum(x => x.Length);
+                            return $"Stopped after {consecutiveFailures} failed messages in a row (last error: {ex.Message}). " +
+                                   $"{notAttempted} recipients were not attempted. Check SMTP settings before re-running.";
+                        }
                     }
                 }
             }
