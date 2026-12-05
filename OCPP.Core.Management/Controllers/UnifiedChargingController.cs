@@ -1273,6 +1273,9 @@ namespace OCPP.Core.Management.Controllers
 
         // ── Session enrichment — live power & connector numbers ──────────────
 
+        /// <summary>Charger-reported power at or below this (kW) counts as "not charging".</summary>
+        private const double NearZeroPowerKw = 0.05;
+
         /// <summary>
         /// Fills CurrentPowerKw/PowerSource on an active session, trying in order:
         /// 1. Local only: the OCPP server's in-memory ChargeRateKW from the latest MeterValues
@@ -1280,6 +1283,7 @@ namespace OCPP.Core.Management.Controllers
         /// 2. A rate calculated from successive energy readings (<see cref="SessionPowerTracker"/>).
         ///    For partner sessions this is the only "live" option, since OCPI only gives a running kWh total.
         /// 3. Average power over the session so far, until the first rate can be calculated.
+        /// A charger-reported ~0 kW is overridden by step 2 when the session's energy is still rising.
         /// </summary>
         private async Task ApplyCurrentPowerAsync(UnifiedSessionDto session)
         {
@@ -1301,27 +1305,38 @@ namespace OCPP.Core.Management.Controllers
                 if (kw.HasValue) source = "Charger";
             }
 
+            // Partner: use the CPO's own last_updated as the reading time; CPOs push every few
+            // minutes, so allow a longer gap before treating the last rate as stale.
+            var sampleTime = DateTime.UtcNow;
+            var staleAfter = TimeSpan.FromMinutes(5);
+            if (session.ProviderType == ProviderType.Partner)
+            {
+                staleAfter = TimeSpan.FromMinutes(15);
+                if (UnifiedId.TryParse(session.Id, out _, out var nativeSessionId))
+                {
+                    var lastUpdated = await _dbContext.OcpiPartnerSessions
+                        .Where(p => p.SessionId == nativeSessionId)
+                        .Select(p => (DateTime?)p.LastUpdated)
+                        .FirstOrDefaultAsync();
+                    if (lastUpdated.HasValue) sampleTime = lastUpdated.Value;
+                }
+            }
+
+            // Always feed the tracker, even while the charger reports power, so a calculated rate
+            // is ready the moment the charger's own value can't be trusted.
+            var calculatedKw = SessionPowerTracker.Observe(session.Id, session.EnergyDelivered, sampleTime, staleAfter);
+
             if (!kw.HasValue)
             {
-                // Partner: use the CPO's own last_updated as the reading time; CPOs push every few
-                // minutes, so allow a longer gap before treating the last rate as stale.
-                var sampleTime = DateTime.UtcNow;
-                var staleAfter = TimeSpan.FromMinutes(5);
-                if (session.ProviderType == ProviderType.Partner)
-                {
-                    staleAfter = TimeSpan.FromMinutes(15);
-                    if (UnifiedId.TryParse(session.Id, out _, out var nativeSessionId))
-                    {
-                        var lastUpdated = await _dbContext.OcpiPartnerSessions
-                            .Where(p => p.SessionId == nativeSessionId)
-                            .Select(p => (DateTime?)p.LastUpdated)
-                            .FirstOrDefaultAsync();
-                        if (lastUpdated.HasValue) sampleTime = lastUpdated.Value;
-                    }
-                }
-
-                kw = SessionPowerTracker.Observe(session.Id, session.EnergyDelivered, sampleTime, staleAfter);
+                kw = calculatedKw;
                 if (kw.HasValue) source = "Calculated";
+            }
+            else if (kw.Value <= NearZeroPowerKw && calculatedKw.HasValue && calculatedKw.Value > NearZeroPowerKw)
+            {
+                // Some chargers keep reporting 0 kW while energy is clearly still flowing (the
+                // session's kWh rose within staleAfter). Trust the energy readings over that zero.
+                kw = calculatedKw;
+                source = "Calculated";
             }
 
             if (!kw.HasValue && session.DurationMinutes >= 2 && session.EnergyDelivered > 0)

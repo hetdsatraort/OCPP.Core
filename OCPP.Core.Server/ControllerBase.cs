@@ -213,13 +213,25 @@ namespace OCPP.Core.Server
             }
 
             ocs.ChargeRateKW = currentChargeKW;
-            if (meterKWH >= 0 && !currentChargeKW.HasValue &&
+
+            // Some chargers report Power.Active.Import = 0 (or a near-zero idle value) while the
+            // energy register keeps climbing. Treat that like "no power reported" whenever the
+            // meter has actually advanced since the last sample, so the rate is derived from it.
+            bool reportedNearZero = currentChargeKW.HasValue && currentChargeKW.Value <= NearZeroPowerKW;
+            bool meterAdvanced = meterKWH >= 0 && ocs.MeterKWH.HasValue && meterKWH > ocs.MeterKWH.Value;
+
+            if (meterKWH >= 0 && (!currentChargeKW.HasValue || (reportedNearZero && meterAdvanced)) &&
                 ocs.MeterKWH.HasValue && ocs.MeterKWH <= meterKWH &&
                 ocs.MeterValueDate < meterTime)
             {
                 try
                 {
-                    // Chargepoint sends no power (kW) => calculate from meter and time (from last sample)
+                    // Chargepoint sends no (or a zero) power value => calculate from meter and time (from last sample)
+                    if (reportedNearZero)
+                    {
+                        Logger.LogDebug("MeterValues => ChargePoint={0} / Connector={1} reported {2}kW but meter advanced {3} => {4}kWh; deriving power from meter",
+                            ChargePointStatus?.Id, connectorId, currentChargeKW, ocs.MeterKWH, meterKWH);
+                    }
                     double diffMeter = meterKWH - ocs.MeterKWH.Value;
                     ocs.ChargeRateKW = diffMeter / ((meterTime.Subtract(ocs.MeterValueDate).TotalSeconds) / (60 * 60));
                     Logger.LogDebug("MeterValues => Calculated power for ChargePoint={0} / Connector={1} / Power: {2}kW", ChargePointStatus?.Id, connectorId, ocs.ChargeRateKW);
@@ -242,6 +254,58 @@ namespace OCPP.Core.Server
                 else
                 {
                     Logger.LogError("MeterValues => Error adding new OnlineConnectorStatus for ChargePoint={0} / Connector={1} / meterKWH: {2}", ChargePointStatus?.Id, connectorId, meterKWH);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Reported power at or below this (kW) is treated as "not charging" — and, if the energy
+        /// register still moved, as a bogus reading to be replaced by the meter-derived rate.
+        /// </summary>
+        protected const double NearZeroPowerKW = 0.05;
+
+        /// <summary>
+        /// Collects Power.Active.Import samples from ONE MeterValue (one timestamp).
+        /// A total (no phase) sample wins. Otherwise per-phase samples (L1/L2/L3 or L1-N/L2-N/L3-N)
+        /// are summed, one value per phase. N and line-to-line samples are ignored, since they are
+        /// not the power delivered to the EV. Previously the last sample simply overwrote the
+        /// others, so a charger sending a neutral or idle-phase value last read as 0 kW.
+        /// </summary>
+        protected sealed class PowerSampleCollector
+        {
+            private double _totalKW = -1;
+            private readonly double?[] _phaseKW = new double?[3];
+
+            /// <param name="kw">Sample value already converted to kW</param>
+            /// <param name="phase">Phase enum name (e.g. "L1", "L1N", "N") or null for a total</param>
+            public void Add(double kw, string phase)
+            {
+                if (double.IsNaN(kw) || double.IsInfinity(kw)) return;
+
+                if (string.IsNullOrEmpty(phase))
+                {
+                    _totalKW = kw;
+                    return;
+                }
+
+                int idx = phase switch
+                {
+                    "L1" or "L1N" => 0,
+                    "L2" or "L2N" => 1,
+                    "L3" or "L3N" => 2,
+                    _ => -1,
+                };
+                if (idx >= 0) _phaseKW[idx] = kw;
+            }
+
+            /// <summary>Total kW for this MeterValue, or -1 if no usable power sample was seen.</summary>
+            public double ResultKW
+            {
+                get
+                {
+                    if (_totalKW >= 0) return _totalKW;
+                    if (_phaseKW.All(p => !p.HasValue)) return -1;
+                    return _phaseKW.Where(p => p.HasValue).Sum(p => p.Value);
                 }
             }
         }

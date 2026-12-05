@@ -457,6 +457,7 @@ namespace OCPP.Core.Server
 
             foreach (MeterValueType meterValue in meterValues)
             {
+                PowerSampleCollector powerSamples = new PowerSampleCollector();
                 foreach (SampledValueType sampleValue in meterValue.SampledValue)
                 {
                     Logger.LogTrace("GetMeterValues => Context={0} / SignedMeterValue={1} / Value={2} / Unit={3} / Location={4} / Measurand={5} / Phase={6}",
@@ -464,29 +465,30 @@ namespace OCPP.Core.Server
 
                     if (sampleValue.Measurand == MeasurandEnumType.Power_Active_Import)
                     {
-                        // current charging power
-                        currentChargeKW = sampleValue.Value;
+                        // current charging power (possibly one sample per phase)
+                        double sampleKW = sampleValue.Value;
                         if (sampleValue.UnitOfMeasure?.Unit == "W" ||
                             sampleValue.UnitOfMeasure?.Unit == "VA" ||
                             sampleValue.UnitOfMeasure?.Unit == "var" ||
                             sampleValue.UnitOfMeasure?.Unit == null ||
                             sampleValue.UnitOfMeasure == null)
                         {
-                            Logger.LogTrace("GetMeterValues => Charging '{0:0.0}' W", currentChargeKW);
+                            Logger.LogTrace("GetMeterValues => Charging '{0:0.0}' W (Phase={1})", sampleKW, sampleValue.Phase);
                             // convert W => kW
-                            currentChargeKW = currentChargeKW / 1000;
+                            sampleKW = sampleKW / 1000;
                         }
                         else if (sampleValue.UnitOfMeasure?.Unit == "KW" ||
                                 sampleValue.UnitOfMeasure?.Unit == "kVA" ||
                                 sampleValue.UnitOfMeasure?.Unit == "kvar")
                         {
                             // already kW => OK
-                            Logger.LogTrace("GetMeterValues => Charging '{0:0.0}' kW", currentChargeKW);
+                            Logger.LogTrace("GetMeterValues => Charging '{0:0.0}' kW (Phase={1})", sampleKW, sampleValue.Phase);
                         }
                         else
                         {
                             Logger.LogWarning("GetMeterValues => Charging: unexpected unit: '{0}' (Value={1})", sampleValue.UnitOfMeasure?.Unit, sampleValue.Value);
                         }
+                        powerSamples.Add(sampleKW, sampleValue.Phase?.ToString());
                     }
                     else if (sampleValue.Measurand == MeasurandEnumType.Energy_Active_Import_Register ||
                              sampleValue.Measurand == null)  // Spec: Default=Energy_Active_Import_Register
@@ -521,6 +523,12 @@ namespace OCPP.Core.Server
                         stateOfCharge = sampleValue.Value;
                         Logger.LogTrace("GetMeterValues => SoC: '{0:0.0}'%", stateOfCharge);
                     }
+                }
+
+                // Latest MeterValue carrying power wins (phases summed within it)
+                if (powerSamples.ResultKW >= 0)
+                {
+                    currentChargeKW = powerSamples.ResultKW;
                 }
             }
         }

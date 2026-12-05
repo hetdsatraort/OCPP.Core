@@ -7,8 +7,9 @@ namespace OCPP.Core.Management.Services
     /// Process-wide, in-memory estimate of a charging session's current output power, derived from
     /// successive cumulative-energy readings: kW = ΔkWh ÷ Δhours between the last two readings that
     /// actually changed. Used when no charger-reported power is available, i.e. for OCPI partner
-    /// sessions (a CPO only pushes a running kWh total) and for local chargers that aren't currently
-    /// reporting through the OCPP server.
+    /// sessions (a CPO only pushes a running kWh total), for local chargers that aren't currently
+    /// reporting through the OCPP server, and to override a charger that reports ~0 kW while its
+    /// energy register is still rising.
     ///
     /// Nothing is persisted, so after an app restart the first reading only seeds a sample and a
     /// value appears from the next energy change onwards. Callers should fall back to the session's
