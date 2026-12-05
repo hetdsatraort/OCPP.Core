@@ -100,8 +100,8 @@
     {
         public string ToEmail { get; set; } = string.Empty;
         public string CustomerName { get; set; } = string.Empty;
-        public string Reason { get; set; } = string.Empty;
-        public string SupportNumber { get; set; } = string.Empty;
+        //public string Reason { get; set; } = string.Empty;
+        //public string SupportNumber { get; set; } = string.Empty;
         public string StartDate { get; set; } = string.Empty;
         public string EndDate { get; set; } = string.Empty;
        

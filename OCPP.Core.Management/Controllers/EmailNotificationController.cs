@@ -188,7 +188,7 @@ namespace OCPP.Core.Management.Controllers
         [HttpPost("BulkCustomerNotification-sendemail")]
         public async Task<IActionResult> BulkCustomerNotification([FromBody] BulkNotificationHyChargeRequest request)
         {
-            if (request == null)
+            if (request == null) 
             {
                 return BadRequest("Invalid notification request.");
             }
@@ -222,8 +222,8 @@ namespace OCPP.Core.Management.Controllers
                     {
                         ToEmail = customer.EMailID,
                         CustomerName = customer.FirstName,
-                        Reason = request.Reason,
-                        SupportNumber = request.SupportNumber,
+                        //Reason = request.Reason,
+                        //SupportNumber = request.SupportNumber,
                         StartDate = request.StartDate,
                         EndDate = request.EndDate
                     };
