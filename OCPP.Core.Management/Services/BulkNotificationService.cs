@@ -1,0 +1,489 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using MimeKit;
+using OCPP.Core.Database;
+using OCPP.Core.Management.Models;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+
+namespace OCPP.Core.Management.Services
+{
+    public enum BulkNotificationType
+    {
+        Email,
+        Sms
+    }
+
+    public enum BulkNotificationState
+    {
+        Queued,
+        Running,
+        Completed,
+        Cancelled,
+        Failed
+    }
+
+    /// <summary>
+    /// One bulk send to all active customers. Progress counters are updated by the background
+    /// worker and read by the API, so all access goes through <see cref="_sync"/>.
+    /// </summary>
+    public class BulkNotificationJob
+    {
+        private readonly object _sync = new object();
+        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+
+        public BulkNotificationJob(BulkNotificationType type, BulkNotificationHyChargeRequest request, string requestedBy)
+        {
+            Type = type;
+            Request = request;
+            RequestedBy = requestedBy;
+            QueuedAtUtc = DateTime.UtcNow;
+        }
+
+        public Guid Id { get; } = Guid.NewGuid();
+        public BulkNotificationType Type { get; }
+        public BulkNotificationHyChargeRequest Request { get; }
+        public string RequestedBy { get; }
+        public DateTime QueuedAtUtc { get; }
+        public CancellationToken CancellationToken => _cts.Token;
+
+        private BulkNotificationState _state = BulkNotificationState.Queued;
+        private DateTime? _startedAtUtc;
+        private DateTime? _finishedAtUtc;
+        private int _total;
+        private int _sent;
+        private int _failed;
+        private int _skipped;
+        private string _message = "Waiting to start.";
+
+        public BulkNotificationState State { get { lock (_sync) { return _state; } } }
+
+        public bool IsActive
+        {
+            get { lock (_sync) { return _state == BulkNotificationState.Queued || _state == BulkNotificationState.Running; } }
+        }
+
+        /// <summary>Returns false if the job was cancelled before it could start.</summary>
+        public bool TryMarkRunning()
+        {
+            lock (_sync)
+            {
+                if (_state != BulkNotificationState.Queued)
+                {
+                    return false;
+                }
+
+                _state = BulkNotificationState.Running;
+                _startedAtUtc = DateTime.UtcNow;
+                _message = "Loading recipients.";
+                return true;
+            }
+        }
+
+        public void SetRecipients(int total, int skipped)
+        {
+            lock (_sync)
+            {
+                _total = total;
+                _skipped += skipped;
+                _message = $"Sending to {total} recipients.";
+            }
+        }
+
+        public void RecordSent() { lock (_sync) { _sent++; } }
+        public void RecordFailed() { lock (_sync) { _failed++; } }
+
+        public void Finish(BulkNotificationState state, string message)
+        {
+            lock (_sync)
+            {
+                _state = state;
+                _finishedAtUtc = DateTime.UtcNow;
+                _message = message;
+            }
+        }
+
+        /// <summary>Returns false if the job has already finished.</summary>
+        public bool RequestCancel()
+        {
+            lock (_sync)
+            {
+                if (_state == BulkNotificationState.Queued)
+                {
+                    _state = BulkNotificationState.Cancelled;
+                    _finishedAtUtc = DateTime.UtcNow;
+                    _message = "Cancelled before it started. Nothing was sent.";
+                    _cts.Cancel();
+                    return true;
+                }
+
+                if (_state == BulkNotificationState.Running)
+                {
+                    _message = "Cancelling...";
+                    _cts.Cancel();
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        public BulkNotificationJobStatus ToStatus()
+        {
+            lock (_sync)
+            {
+                return new BulkNotificationJobStatus
+                {
+                    JobId = Id,
+                    Type = Type.ToString(),
+                    State = _state.ToString(),
+                    RequestedBy = RequestedBy,
+                    QueuedAtUtc = QueuedAtUtc,
+                    StartedAtUtc = _startedAtUtc,
+                    FinishedAtUtc = _finishedAtUtc,
+                    Total = _total,
+                    Processed = _sent + _failed,
+                    Sent = _sent,
+                    Failed = _failed,
+                    Skipped = _skipped,
+                    Message = _message
+                };
+            }
+        }
+    }
+
+    public class BulkNotificationJobStatus
+    {
+        public Guid JobId { get; set; }
+        public string Type { get; set; } = string.Empty;
+        public string State { get; set; } = string.Empty;
+        public string RequestedBy { get; set; } = string.Empty;
+        public DateTime QueuedAtUtc { get; set; }
+        public DateTime? StartedAtUtc { get; set; }
+        public DateTime? FinishedAtUtc { get; set; }
+        /// <summary>Recipients the job will attempt (after removing duplicates and invalid addresses/numbers).</summary>
+        public int Total { get; set; }
+        public int Processed { get; set; }
+        public int Sent { get; set; }
+        public int Failed { get; set; }
+        /// <summary>Active customers not attempted because their email/phone number is invalid.</summary>
+        public int Skipped { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
+
+    public class BulkNotificationResponse
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = string.Empty;
+        public BulkNotificationJobStatus Job { get; set; }
+    }
+
+    /// <summary>
+    /// In-memory queue of bulk notification jobs. Only one job per type (email / SMS) can be queued or
+    /// running at a time, so a double click or a retried request cannot send the same message twice.
+    /// Jobs are not persisted: if the API restarts mid-run the job stops and is not resumed.
+    /// </summary>
+    public class BulkNotificationQueue
+    {
+        private const int MaxFinishedJobsKept = 50;
+
+        private readonly Channel<BulkNotificationJob> _channel =
+            Channel.CreateUnbounded<BulkNotificationJob>(new UnboundedChannelOptions { SingleReader = true });
+        private readonly ConcurrentDictionary<Guid, BulkNotificationJob> _jobs = new ConcurrentDictionary<Guid, BulkNotificationJob>();
+        private readonly object _enqueueLock = new object();
+
+        public ChannelReader<BulkNotificationJob> Reader => _channel.Reader;
+
+        /// <summary>
+        /// Queues a new job. Returns false (and the job already in progress) if one of the same type is
+        /// already queued or running.
+        /// </summary>
+        public bool TryEnqueue(BulkNotificationType type, BulkNotificationHyChargeRequest request, string requestedBy, out BulkNotificationJob job)
+        {
+            lock (_enqueueLock)
+            {
+                var active = _jobs.Values.FirstOrDefault(j => j.Type == type && j.IsActive);
+                if (active != null)
+                {
+                    job = active;
+                    return false;
+                }
+
+                job = new BulkNotificationJob(type, request, requestedBy);
+                _jobs[job.Id] = job;
+                PruneFinishedJobs();
+                _channel.Writer.TryWrite(job);
+                return true;
+            }
+        }
+
+        public BulkNotificationJob Get(Guid id) => _jobs.TryGetValue(id, out var job) ? job : null;
+
+        public IReadOnlyList<BulkNotificationJob> Recent() =>
+            _jobs.Values.OrderByDescending(j => j.QueuedAtUtc).ToList();
+
+        private void PruneFinishedJobs()
+        {
+            var finished = _jobs.Values
+                .Where(j => !j.IsActive)
+                .OrderByDescending(j => j.QueuedAtUtc)
+                .Skip(MaxFinishedJobsKept)
+                .ToList();
+
+            foreach (var old in finished)
+            {
+                _jobs.TryRemove(old.Id, out _);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs queued bulk notification jobs one at a time, outside the HTTP request, so a client
+    /// timeout or retry has no effect on the send.
+    /// Settings (all optional, section "BulkNotification"):
+    ///   EmailDelayMs (default 2100: stays under Office 365's 30 messages/minute limit)
+    ///   SmsDelayMs (default 100)
+    ///   MaxConsecutiveFailures (default 25: stops the job, e.g. on bad SMTP/SMS credentials)
+    /// </summary>
+    public class BulkNotificationBackgroundService : BackgroundService
+    {
+        private readonly BulkNotificationQueue _queue;
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly IConfiguration _configuration;
+        private readonly ILogger<BulkNotificationBackgroundService> _logger;
+
+        public BulkNotificationBackgroundService(
+            BulkNotificationQueue queue,
+            IServiceScopeFactory scopeFactory,
+            IConfiguration configuration,
+            ILogger<BulkNotificationBackgroundService> logger)
+        {
+            _queue = queue;
+            _scopeFactory = scopeFactory;
+            _configuration = configuration;
+            _logger = logger;
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            try
+            {
+                await foreach (var job in _queue.Reader.ReadAllAsync(stoppingToken))
+                {
+                    if (!job.TryMarkRunning())
+                    {
+                        continue; // cancelled while waiting
+                    }
+
+                    await RunJobAsync(job, stoppingToken);
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // application shutting down
+            }
+        }
+
+        private async Task RunJobAsync(BulkNotificationJob job, CancellationToken stoppingToken)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, job.CancellationToken);
+            var ct = linked.Token;
+
+            _logger.LogInformation("Bulk {Type} notification job {JobId} started by {User}", job.Type, job.Id, job.RequestedBy);
+
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                string result = job.Type == BulkNotificationType.Email
+                    ? await RunEmailAsync(scope.ServiceProvider, job, ct)
+                    : await RunSmsAsync(scope.ServiceProvider, job, ct);
+
+                var status = job.ToStatus();
+                var state = result == null ? BulkNotificationState.Completed : BulkNotificationState.Failed;
+                job.Finish(state, result ?? $"Finished. Sent: {status.Sent}, Failed: {status.Failed}, Skipped: {status.Skipped}.");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                var status = job.ToStatus();
+                var why = stoppingToken.IsCancellationRequested ? "API shut down" : "Cancelled";
+                job.Finish(BulkNotificationState.Cancelled,
+                    $"{why} after {status.Processed} of {status.Total}. Sent: {status.Sent}, Failed: {status.Failed}. The rest were not sent.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Bulk {Type} notification job {JobId} failed", job.Type, job.Id);
+                job.Finish(BulkNotificationState.Failed, $"Stopped with an error: {ex.Message}");
+            }
+
+            var final = job.ToStatus();
+            _logger.LogInformation(
+                "Bulk {Type} notification job {JobId} {State}. Total: {Total}, Sent: {Sent}, Failed: {Failed}, Skipped: {Skipped}",
+                job.Type, job.Id, final.State, final.Total, final.Sent, final.Failed, final.Skipped);
+        }
+
+        /// <returns>null on normal completion, otherwise the reason the job was stopped early.</returns>
+        private async Task<string> RunEmailAsync(IServiceProvider services, BulkNotificationJob job, CancellationToken ct)
+        {
+            var db = services.GetRequiredService<OCPPCoreContext>();
+            var emailService = services.GetRequiredService<IEmailNotificationServices>();
+
+            var users = await db.Users.AsNoTracking()
+                .Where(u => u.Active == 1 && u.EMailID != null && u.EMailID.Trim() != "")
+                .Select(u => new { u.EMailID, u.FirstName })
+                .ToListAsync(ct);
+
+            // One email per address, even if several accounts share it
+            var recipients = new List<(string Email, string Name)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var invalid = 0;
+            foreach (var u in users)
+            {
+                var email = u.EMailID.Trim();
+                if (!MailboxAddress.TryParse(email, out _))
+                {
+                    invalid++;
+                    continue;
+                }
+                if (seen.Add(email))
+                {
+                    recipients.Add((email, u.FirstName));
+                }
+            }
+
+            job.SetRecipients(recipients.Count, invalid);
+
+            var delay = TimeSpan.FromMilliseconds(_configuration.GetValue("BulkNotification:EmailDelayMs", 2100));
+            var maxConsecutiveFailures = _configuration.GetValue("BulkNotification:MaxConsecutiveFailures", 25);
+            var consecutiveFailures = 0;
+
+            await using var sender = new SmtpBulkSender(_configuration, _logger);
+
+            for (var i = 0; i < recipients.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (email, name) = recipients[i];
+
+                try
+                {
+                    var (subject, html) = await emailService.BuildNotificationHyChargeAsync(new NotificationHyChargeRequest
+                    {
+                        ToEmail = email,
+                        CustomerName = name,
+                        StartDate = job.Request.StartDate,
+                        EndDate = job.Request.EndDate
+                    });
+
+                    await sender.SendAsync(email, subject, html, ct);
+                    job.RecordSent();
+                    consecutiveFailures = 0;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    job.RecordFailed();
+                    consecutiveFailures++;
+                    _logger.LogError(ex, "Bulk job {JobId}: failed to send notification email to {Email}", job.Id, email);
+
+                    if (consecutiveFailures >= maxConsecutiveFailures)
+                    {
+                        return $"Stopped after {consecutiveFailures} failures in a row (last error: {ex.Message}). " +
+                               $"{recipients.Count - i - 1} recipients were not attempted. Check SMTP settings before re-running.";
+                    }
+                }
+
+                if (i < recipients.Count - 1)
+                {
+                    await Task.Delay(delay, ct);
+                }
+            }
+
+            return null;
+        }
+
+        /// <returns>null on normal completion, otherwise the reason the job was stopped early.</returns>
+        private async Task<string> RunSmsAsync(IServiceProvider services, BulkNotificationJob job, CancellationToken ct)
+        {
+            var db = services.GetRequiredService<OCPPCoreContext>();
+            var smsService = services.GetRequiredService<IMaintenanceSmsService>();
+
+            var users = await db.Users.AsNoTracking()
+                .Where(u => u.Active == 1 && u.PhoneNumber != null && u.PhoneNumber.Trim() != "")
+                .Select(u => new { u.PhoneNumber, u.FirstName })
+                .ToListAsync(ct);
+
+            // One SMS per mobile number (after normalising "+91 98765 43210" and "9876543210" to the same number)
+            var recipients = new List<(string Mobile, string Name)>();
+            var seen = new HashSet<string>();
+            var invalid = 0;
+            foreach (var u in users)
+            {
+                if (!PhoneNumberHelper.TryNormalizeIndianMobile(u.PhoneNumber, out var mobile))
+                {
+                    invalid++;
+                    continue;
+                }
+                if (seen.Add(mobile))
+                {
+                    recipients.Add((mobile, u.FirstName));
+                }
+            }
+
+            job.SetRecipients(recipients.Count, invalid);
+
+            var delay = TimeSpan.FromMilliseconds(_configuration.GetValue("BulkNotification:SmsDelayMs", 100));
+            var maxConsecutiveFailures = _configuration.GetValue("BulkNotification:MaxConsecutiveFailures", 25);
+            var consecutiveFailures = 0;
+
+            for (var i = 0; i < recipients.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (mobile, name) = recipients[i];
+
+                var result = await smsService.SendAsync(new NotificationHyChargeSMSRequest
+                {
+                    PhoneNumber = mobile,
+                    CustomerName = name,
+                    Reason = job.Request.Reason,
+                    SupportNumber = job.Request.SupportNumber,
+                    StartDate = job.Request.StartDate,
+                    EndDate = job.Request.EndDate
+                }, ct);
+
+                if (result == SmsSendResult.Sent)
+                {
+                    job.RecordSent();
+                    consecutiveFailures = 0;
+                }
+                else
+                {
+                    job.RecordFailed();
+                    consecutiveFailures++;
+
+                    if (consecutiveFailures >= maxConsecutiveFailures)
+                    {
+                        return $"Stopped after {consecutiveFailures} failures in a row. " +
+                               $"{recipients.Count - i - 1} recipients were not attempted. Check the SMS gateway settings and logs before re-running.";
+                    }
+                }
+
+                if (i < recipients.Count - 1)
+                {
+                    await Task.Delay(delay, ct);
+                }
+            }
+
+            return null;
+        }
+    }
+}

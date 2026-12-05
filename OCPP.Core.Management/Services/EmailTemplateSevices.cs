@@ -22,7 +22,6 @@ namespace OCPP.Core.Management.Services
     public interface IEmailTemplateSevices
     {
 
-        Task<(string message, bool success)> CallEmailServiceTemplate(string email, string emailBody, string subject);
         Task SendEmailAsync(string toEmail, string subject, string htmlBody);
     }
 
@@ -43,89 +42,6 @@ namespace OCPP.Core.Management.Services
 
 
 
-        public async Task<(string message, bool success)> CallEmailServiceTemplate(string email, string emailBody, string subject)
-        {
-            var mailsent = string.Empty;
-            bool success = true;
-
-            try
-            {
-                var toEmail = email;
-                var mailtype = _configuration["EmailAPIDetails:MailType"];
-                var apiUrl = _configuration["EmailAPIDetails:EmailAPIURL"];
-                var apiToken = _configuration["EmailAPIDetails:EmailAPIToken"];
-                var fromEmail = _configuration["EmailAPIDetails:FromEmail"];
-                var replyToEmail = _configuration["EmailAPIDetails:ReplyToEmail"];
-
-
-                var jsonContent = $@"{{
-                                        ""apiver"": ""1.0"",
-                                        ""email"": {{
-                                            ""api"": true,
-                                            ""ver"": ""1.0"",
-                                            ""messages"": [
-                                                {{
-                                                    ""addresses"": [
-                                                        {{
-                                                            ""to"": [
-                                                                {{
-                                                                    ""emailid"": ""{toEmail}""
-                                                                }}
-                                                            ]
-                                                        }}
-                                                    ],
-                                                   ""subject"": ""{subject}"",
-                                                   ""mailtype"": ""{mailtype}"",
-                                                    ""content"": [
-                                                        {{
-                                                            ""type"": ""text/html"",
-                                                            ""value"":  ""{emailBody}""
-                                                        }}
-                                                    ],
-                                                    ""from"": {{
-                                                        ""emailid"": ""{fromEmail}""
-                                                    }},
-                                                    ""reply_to"": {{
-                                                        ""emailid"": ""{replyToEmail}""
-                                                    }}
-                                                }}
-                                            ]
-                                        }}
-                                    }}";
-
-
-                using (var httpClient = new HttpClient())
-                {
-                    httpClient.DefaultRequestHeaders.Add("Authorization", "Bearer " + apiToken);
-                    var content = new StringContent(jsonContent, Encoding.UTF8, "application/json");
-                    var response = await httpClient.PostAsync(apiUrl, content);
-                    if (response.IsSuccessStatusCode)
-                    {
-                        string responseContent = await response.Content.ReadAsStringAsync();
-                        Console.WriteLine("Response:");
-                        Console.WriteLine(responseContent);
-                        mailsent = "SUCCESS";
-                        _logger.LogInformation($"Sending Email Sent Successfully to {toEmail} and {response.StatusCode}");
-
-                    }
-                    else
-                    {
-                        Console.WriteLine("Error: " + response.StatusCode);
-                        mailsent = "ERROR";
-                        _logger.LogInformation($"Error Sending Email to {toEmail}: {response.StatusCode}");
-
-                    }
-                }
-
-            }
-            catch (Exception ex)
-            {
-                mailsent = "EXCEPTION";
-                _logger.LogError($"Exception Sending Email: {ex.Message}");
-            }
-
-            return (mailsent, success);
-        }
 
 
 
@@ -139,16 +55,7 @@ namespace OCPP.Core.Management.Services
                 var host = _configuration["SmtpSettings:Host"]!;
                 var port = int.Parse(_configuration["SmtpSettings:Port"]!);
 
-                var message = new MimeMessage();
-
-                message.From.Add(new MailboxAddress("HyCharge", senderEmail));
-                message.To.Add(MailboxAddress.Parse(toEmail));
-                message.Subject = subject;
-
-                message.Body = new BodyBuilder
-                {
-                    HtmlBody = htmlBody
-                }.ToMessageBody();
+                var message = BuildMessage(senderEmail, toEmail, subject, htmlBody);
 
                 using var smtp = new SmtpClient();
 
@@ -171,7 +78,101 @@ namespace OCPP.Core.Management.Services
 
         }
 
+        internal static MimeMessage BuildMessage(string senderEmail, string toEmail, string subject, string htmlBody)
+        {
+            var message = new MimeMessage();
 
+            message.From.Add(new MailboxAddress("HyCharge", senderEmail));
+            message.To.Add(MailboxAddress.Parse(toEmail));
+            message.Subject = subject;
+
+            message.Body = new BodyBuilder
+            {
+                HtmlBody = htmlBody
+            }.ToMessageBody();
+
+            return message;
+        }
+
+
+    }
+
+
+    /// <summary>
+    /// Sends many emails over one SMTP connection (connect + authenticate once instead of per email).
+    /// If a send fails the connection is dropped and re-opened for the next recipient. A failed
+    /// recipient is never retried, so nobody can get the same email twice.
+    /// </summary>
+    public sealed class SmtpBulkSender : IAsyncDisposable
+    {
+        private readonly ILogger _logger;
+        private readonly string _senderEmail;
+        private readonly string _password;
+        private readonly string _host;
+        private readonly int _port;
+        private SmtpClient _smtp;
+
+        public SmtpBulkSender(IConfiguration configuration, ILogger logger)
+        {
+            _logger = logger;
+            _senderEmail = configuration["SmtpSettings:SenderEmail"]!;
+            _password = configuration["SmtpSettings:Password"]!;
+            _host = configuration["SmtpSettings:Host"]!;
+            _port = int.Parse(configuration["SmtpSettings:Port"]!);
+        }
+
+        public async Task SendAsync(string toEmail, string subject, string htmlBody, System.Threading.CancellationToken cancellationToken)
+        {
+            var message = EmailTemplateSevices.BuildMessage(_senderEmail, toEmail, subject, htmlBody);
+
+            try
+            {
+                if (_smtp == null || !_smtp.IsConnected || !_smtp.IsAuthenticated)
+                {
+                    await ResetAsync();
+                    _smtp = new SmtpClient();
+                    await _smtp.ConnectAsync(_host, _port, SecureSocketOptions.StartTls, cancellationToken);
+                    await _smtp.AuthenticateAsync(_senderEmail, _password, cancellationToken);
+                }
+
+                var response = await _smtp.SendAsync(message, cancellationToken);
+                _logger.LogInformation("Bulk email sent to {Email}. SMTP response: {Response}", toEmail, response);
+            }
+            catch
+            {
+                // Connection may be in an unknown state; open a fresh one for the next recipient
+                await ResetAsync();
+                throw;
+            }
+        }
+
+        private async Task ResetAsync()
+        {
+            if (_smtp == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (_smtp.IsConnected)
+                {
+                    await _smtp.DisconnectAsync(true);
+                }
+            }
+            catch
+            {
+                // ignore: we are discarding this connection anyway
+            }
+
+            _smtp.Dispose();
+            _smtp = null;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await ResetAsync();
+        }
     }
 
 }

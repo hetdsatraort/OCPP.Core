@@ -25,6 +25,7 @@ namespace OCPP.Core.Management.Services
         Task SendIssueAssignedAsync(IssueAssignedEmailNotificationRequest request);
         Task SendIssueResolvedAsync(IssueResolvedEmailNotificationRequest request);
         Task SendNotificationHyChargeAsync(NotificationHyChargeRequest request);
+        Task<(string Subject, string HtmlBody)> BuildNotificationHyChargeAsync(NotificationHyChargeRequest request);
 
     }
 
@@ -180,7 +181,17 @@ namespace OCPP.Core.Management.Services
 
         public async Task SendNotificationHyChargeAsync(NotificationHyChargeRequest request)
         {
-            // Send welcome email template
+            var (mailsubject, emailcontant) = await BuildNotificationHyChargeAsync(request);
+
+            await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
+        }
+
+        /// <summary>
+        /// Renders the HyCharge service-update email without sending it (used by the bulk job,
+        /// which sends over its own shared SMTP connection).
+        /// </summary>
+        public async Task<(string Subject, string HtmlBody)> BuildNotificationHyChargeAsync(NotificationHyChargeRequest request)
+        {
             //var mailsubject = "HyCharge Service Update: Temporary Charger Availability Disruption";
             var mailsubject = "HyCharge Service Update | Scheduled Software Upgrades";
             var templatePath = Path.Combine(AppContext.BaseDirectory, "EmailTemplate", "NotificationHyCharge.html");
@@ -190,9 +201,8 @@ namespace OCPP.Core.Management.Services
             //emailcontant = emailcontant.Replace("{{SupportNumber}}", System.Net.WebUtility.HtmlEncode(request.SupportNumber));
             emailcontant = emailcontant.Replace("{{StartDate}}", System.Net.WebUtility.HtmlEncode(request.StartDate));
             emailcontant = emailcontant.Replace("{{EndDate}}", System.Net.WebUtility.HtmlEncode(request.EndDate));
-             
 
-            await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
+            return (mailsubject, emailcontant);
         }
 
     }

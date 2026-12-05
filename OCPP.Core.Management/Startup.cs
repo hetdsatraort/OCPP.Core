@@ -166,6 +166,11 @@ namespace OCPP.Core.Management
             services.AddScoped<IPartnerInvoiceService, PartnerInvoiceService>();
             services.AddScoped<IEmailNotificationServices, EmailNotificationServices>();
             services.AddScoped<IEmailTemplateSevices, EmailTemplateSevices>();
+            services.AddScoped<IMaintenanceSmsService, MaintenanceSmsService>();
+
+            // Bulk customer email/SMS: queued and sent in the background, one job per type at a time
+            services.AddSingleton<BulkNotificationQueue>();
+            services.AddHostedService<BulkNotificationBackgroundService>();
             services.AddDistributedMemoryCache();
             
             // Add HttpClient for background services
