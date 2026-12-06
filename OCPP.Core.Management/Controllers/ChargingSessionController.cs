@@ -12,6 +12,7 @@ using OCPP.Core.Management.Models.ChargingHub;
 using OCPP.Core.Management.Models.ChargingSession;
 using OCPP.Core.Management.Services;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -31,6 +32,24 @@ namespace OCPP.Core.Management.Controllers
         private readonly IConfiguration _config;
         private readonly IGunStatusSyncService _gunStatusSyncService;
         private static readonly SemaphoreSlim _sessionLimitCheckLock = new SemaphoreSlim(1, 1);
+
+        // Charge point + connector pairs with a start request still running. A start can take ~2 min
+        // (RemoteStart wait + transaction poll) and no session row exists until the end, so without
+        // this, retries/reloads/second tabs in that window all bind to the same new transaction.
+        // Per process only: the unique index on ChargingSessions.TransactionId covers multiple instances.
+        private static readonly ConcurrentDictionary<string, byte> _startsInProgress = new ConcurrentDictionary<string, byte>();
+
+        private sealed class StartInProgressGuard : IDisposable
+        {
+            private readonly string _key;
+            private StartInProgressGuard(string key) => _key = key;
+
+            /// <summary>Returns null when a start is already running for this key.</summary>
+            public static StartInProgressGuard TryAcquire(string key) =>
+                _startsInProgress.TryAdd(key, 0) ? new StartInProgressGuard(key) : null;
+
+            public void Dispose() => _startsInProgress.TryRemove(_key, out _);
+        }
 
         public ChargingSessionController(
             OCPPCoreContext dbContext,
@@ -126,6 +145,18 @@ namespace OCPP.Core.Management.Controllers
                     {
                         Success = false,
                         Message = "Charge point not found"
+                    });
+                }
+
+                // Only one start at a time per connector; released when this request finishes.
+                using var startGuard = StartInProgressGuard.TryAcquire($"{chargePoint.ChargePointId}_{request.ConnectorId}");
+                if (startGuard == null)
+                {
+                    _logger.LogWarning($"StartChargingSession: Blocked — a start is already in progress for {chargePoint.ChargePointId}/{request.ConnectorId} (user {userId})");
+                    return Ok(new ChargingSessionResponseDto
+                    {
+                        Success = false,
+                        Message = "A charging session is already being started on this connector. Please wait a moment and check your active sessions."
                     });
                 }
 
@@ -341,11 +372,14 @@ namespace OCPP.Core.Management.Controllers
                 {
                     await Task.Delay(pollIntervalMs);
 
+                    // Skip transactions another session already owns, so two start requests that
+                    // took the same baseline can never both bind to the same new transaction.
                     ocppTransaction = await _dbContext.Transactions
                         .Where(t => t.ChargePointId == chargePoint.ChargePointId &&
                                    t.ConnectorId == request.ConnectorId &&
                                    t.StartTagId == request.ChargeTagId &&
-                                   t.TransactionId > baselineTransactionId)
+                                   t.TransactionId > baselineTransactionId &&
+                                   !_dbContext.ChargingSessions.Any(s => s.TransactionId == t.TransactionId))
                         .OrderByDescending(t => t.TransactionId)
                         .FirstOrDefaultAsync();
 
@@ -434,7 +468,27 @@ namespace OCPP.Core.Management.Controllers
                 };
 
                 _dbContext.ChargingSessions.Add(session);
-                await _dbContext.SaveChangesAsync();
+                try
+                {
+                    await _dbContext.SaveChangesAsync();
+                }
+                catch (DbUpdateException dbEx)
+                {
+                    // IX_ChargingSessions_TransactionId_Active: another request (e.g. on another
+                    // instance) linked this transaction between our poll and this save.
+                    _dbContext.Entry(session).State = EntityState.Detached;
+                    bool alreadyClaimed = await _dbContext.ChargingSessions
+                        .AnyAsync(s => s.TransactionId == transactionId && s.Active == 1);
+                    if (!alreadyClaimed)
+                        throw;
+
+                    _logger.LogWarning(dbEx, $"StartChargingSession: Transaction {transactionId} is already linked to another session; not creating a duplicate.");
+                    return Ok(new ChargingSessionResponseDto
+                    {
+                        Success = false,
+                        Message = "This charge has already been started from another request. Please check your active sessions."
+                    });
+                }
                 var socResult = await GetCachedSoC(ocppTransaction.ChargePointId, request.ConnectorId, maxAgeMinutes: 2);
                 // A reading tagged with a different (previous) transaction is the last car's final SoC, not ours.
                 // Readings with no transaction (pre-start MeterValues) are fine to use.
@@ -729,6 +783,20 @@ namespace OCPP.Core.Management.Controllers
                 session.ChargingTariff = tariff.ToString("F2");
                 session.ChargingTotalFee = totalFee.ToString("F2");
 
+                // The same OCPP transaction was already billed on another session (duplicate sessions
+                // from racing start requests) — close this one at ₹0 so the charge is billed once.
+                string billedDuplicateOf = await FindSessionAlreadyBilledForTransactionAsync(session);
+                if (billedDuplicateOf != null)
+                {
+                    _logger.LogWarning($"EndChargingSession: Session {session.RecId} shares OCPP transaction {session.TransactionId} with already-billed session {billedDuplicateOf}. Closing without charge.");
+                    totalFee = 0;
+                    energyTransmitted = 0;
+                    session.EnergyTransmitted = "0.000";
+                    session.ChargingTotalFee = "0.00";
+                    session.StopReason = SessionStopReasons.SystemClosed;
+                    session.StopReasonDetail = $"Duplicate of session {billedDuplicateOf} (OCPP transaction {session.TransactionId}); not billed.";
+                }
+
                 // Calculate charging speed (kW)
                 var duration = actualEndTime - actualStartTime;
                 // Only calculate charging speed if duration is positive
@@ -796,7 +864,9 @@ namespace OCPP.Core.Management.Controllers
                     CurrentCreditBalance = newBalance.ToString("F2"),
                     TransactionType = "Debit",
                     ChargingSessionId = session.RecId,
-                    AdditionalInfo1 = $"Charging at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
+                    AdditionalInfo1 = billedDuplicateOf != null
+                        ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
+                        : $"Charging at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
                     AdditionalInfo2 = $"Energy: {energyTransmitted:F3} kWh @ ₹{tariff:F2}/kWh = ₹{totalFee:F2}",
                     AdditionalInfo3 = $"Meter: {startReading:F3} → {endReading:F3} kWh | Duration: {duration.TotalMinutes:F0}min",
                     Active = 1,
@@ -1989,6 +2059,9 @@ namespace OCPP.Core.Management.Controllers
                 var autoStoppedSessions = new List<string>();
                 var walletsToAdd = new List<Database.EVCDTO.WalletTransactionLog>();
                 var usersToUpdate = new List<Database.EVCDTO.Users>();
+                // OCPP transaction -> session billed for it during this run (debits are saved in batches,
+                // so duplicates in the same run would not see each other in the DB yet)
+                var billedTxnsThisRun = new Dictionary<int, string>();
 
                 foreach (var session in activeSessions)
                 {
@@ -2056,6 +2129,24 @@ namespace OCPP.Core.Management.Controllers
                                     }
                                 }
 
+                                // Same OCPP transaction already billed on another session — close this one at ₹0
+                                string billedDuplicateOf = await FindSessionAlreadyBilledForTransactionAsync(session, billedTxnsThisRun);
+                                if (billedDuplicateOf != null)
+                                {
+                                    _logger.LogWarning("Auto-stop: session {SessionId} shares OCPP transaction {TransactionId} with already-billed session {BilledSessionId}. Closing without charge.",
+                                        session.RecId, session.TransactionId, billedDuplicateOf);
+                                    totalFee = 0;
+                                    energyConsumed = 0;
+                                    session.EnergyTransmitted = "0.00";
+                                    session.ChargingTotalFee = "0.00";
+                                    session.StopReason = SessionStopReasons.SystemClosed;
+                                    session.StopReasonDetail = $"Duplicate of session {billedDuplicateOf} (OCPP transaction {session.TransactionId}); not billed.";
+                                }
+                                else if (totalFee > 0 && session.TransactionId.HasValue)
+                                {
+                                    billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
+                                }
+
                                 // Get balance from pre-loaded data
                                 decimal previousBalance = 0;
                                 if (walletBalancesDict.TryGetValue(session.UserId, out var balanceStr) &&
@@ -2083,7 +2174,9 @@ namespace OCPP.Core.Management.Controllers
                                     CurrentCreditBalance = newBalance.ToString("F2"),
                                     TransactionType = "Debit",
                                     ChargingSessionId = session.RecId,
-                                    AdditionalInfo1 = $"Auto-stopped at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
+                                    AdditionalInfo1 = billedDuplicateOf != null
+                                        ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
+                                        : $"Auto-stopped at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
                                     AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{session.ChargingTariff}/kWh = ₹{totalFee:F2}",
                                     AdditionalInfo3 = $"Limit Violations: {string.Join(", ", limitCheck.ViolatedLimits)}",
                                     Active = 1,
@@ -2309,6 +2402,24 @@ namespace OCPP.Core.Management.Controllers
                             {
                                 totalFee = (decimal)(energyConsumed * tariffValue * 1.18);
                                 session.ChargingTotalFee = totalFee.ToString("F2");
+                            }
+
+                            // Same OCPP transaction already billed on another session — close this one at ₹0
+                            string billedDuplicateOf = await FindSessionAlreadyBilledForTransactionAsync(session, billedTxnsThisRun);
+                            if (billedDuplicateOf != null)
+                            {
+                                _logger.LogWarning("Auto-close: session {SessionId} shares OCPP transaction {TransactionId} with already-billed session {BilledSessionId}. Closing without charge.",
+                                    session.RecId, session.TransactionId, billedDuplicateOf);
+                                totalFee = 0;
+                                energyConsumed = 0;
+                                session.EnergyTransmitted = "0.00";
+                                session.ChargingTotalFee = "0.00";
+                                session.StopReason = SessionStopReasons.SystemClosed;
+                                session.StopReasonDetail = $"Duplicate of session {billedDuplicateOf} (OCPP transaction {session.TransactionId}); not billed.";
+                            }
+                            else if (totalFee > 0)
+                            {
+                                billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
                             }
 
                             // Get balance from pre-loaded data
@@ -2954,6 +3065,36 @@ namespace OCPP.Core.Management.Controllers
                 // Recorded reason only; the details endpoint adds the wallet fallback for legacy rows
                 StopReason = SessionStopReasonMapper.ForChargingSession(session)
             };
+        }
+
+        /// <summary>
+        /// Returns the RecId of another session on the same OCPP transaction that has already been
+        /// charged (in the DB, or earlier in the current batch via <paramref name="billedInThisRun"/>),
+        /// or null. One charge must only be billed once, even if several sessions point at it.
+        /// Zero-amount debit rows (zero-energy closes, earlier duplicates) do not count as billed.
+        /// </summary>
+        private async Task<string> FindSessionAlreadyBilledForTransactionAsync(
+            Database.EVCDTO.ChargingSession session,
+            IReadOnlyDictionary<int, string> billedInThisRun = null)
+        {
+            if (!session.TransactionId.HasValue)
+                return null;
+
+            int txnId = session.TransactionId.Value;
+            if (billedInThisRun != null && billedInThisRun.TryGetValue(txnId, out var billedSessionId) &&
+                billedSessionId != session.RecId)
+                return billedSessionId;
+
+            return await (from w in _dbContext.WalletTransactionLogs
+                          join s in _dbContext.ChargingSessions on w.ChargingSessionId equals s.RecId
+                          where s.TransactionId == txnId &&
+                                s.RecId != session.RecId &&
+                                w.TransactionType == "Debit" &&
+                                w.Active == 1 &&
+                                w.PreviousCreditBalance != w.CurrentCreditBalance
+                          orderby w.CreatedOn
+                          select s.RecId)
+                         .FirstOrDefaultAsync();
         }
 
         private async Task<(bool Success, string Message)> CallOCPPStartTransaction(string chargePointId, int connectorId, string chargeTagId)

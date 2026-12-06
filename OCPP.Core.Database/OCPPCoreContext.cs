@@ -318,6 +318,12 @@ namespace OCPP.Core.Database
 
                 entity.Property(e => e.StopReasonDetail).HasMaxLength(200);
 
+                // One active session per OCPP transaction. Racing start requests on the same gun used to
+                // bind several sessions to one transaction, and each was billed separately.
+                entity.HasIndex(e => e.TransactionId, "IX_ChargingSessions_TransactionId_Active")
+                    .IsUnique()
+                    .HasFilter("[TransactionId] IS NOT NULL AND [Active] = 1");
+
                 entity.HasOne<EVCDTO.UserVehicle>()
                     .WithMany()
                     .HasForeignKey(d => d.VehicleId)
