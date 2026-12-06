@@ -98,6 +98,18 @@ namespace OCPP.Core.Management.Models.Reports
         public int? TransactionId { get; set; }
     }
 
+    // ── Totals across every page of the session list ─────────────────────────
+    public class SessionListSummaryDto
+    {
+        public int TotalSessions { get; set; }
+        public int ActiveSessions { get; set; }
+        public int CompletedSessions { get; set; }
+        public int ZeroEnergySessions { get; set; }
+        public double TotalEnergyKwh { get; set; }
+        public double TotalRevenueInr { get; set; }
+        public int UserCount { get; set; }
+    }
+
     // ── Time-series trend point ───────────────────────────────────────────────
     public class TrendPointDto
     {

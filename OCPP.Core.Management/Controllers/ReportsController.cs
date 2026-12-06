@@ -137,6 +137,14 @@ namespace OCPP.Core.Management.Controllers
                 var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
                 var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
                 var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, status);
+
+                // Summary covers every page; taken before the zero-energy filter so it can say how many are hidden
+                var stats = await query
+                    .Select(s => new { s.EndTime, s.EnergyTransmitted, s.ChargingTotalFee, s.UserId })
+                    .ToListAsync();
+                var summary = BuildSessionListSummary(
+                    stats.Select(s => (s.EndTime, s.EnergyTransmitted, s.ChargingTotalFee, s.UserId)), excludeZeroEnergy);
+
                 if (excludeZeroEnergy) query = query.ExcludeZeroEnergy();
                 int totalRecords = await query.CountAsync();
 
@@ -159,6 +167,7 @@ namespace OCPP.Core.Management.Controllers
                         Page         = page,
                         PageSize     = pageSize,
                         TotalPages   = (int)Math.Ceiling((double)totalRecords / pageSize),
+                        Summary      = summary,
                         Sessions     = rows
                     }
                 });
@@ -1154,6 +1163,43 @@ namespace OCPP.Core.Management.Controllers
             }
 
             avgSoCGain = socSessions > 0 ? totalSoCGain / socSessions : 0;
+        }
+
+        /// <summary>
+        /// Totals for the session list. Same zero-energy rule as BuildRoamingSummary: with excludeZeroEnergy
+        /// they are left out of every total but still counted in ZeroEnergySessions.
+        /// </summary>
+        private static SessionListSummaryDto BuildSessionListSummary(
+            IEnumerable<(DateTime EndTime, string Energy, string Fee, string UserId)> sessions, bool excludeZeroEnergy)
+        {
+            var summary = new SessionListSummaryDto();
+            var users   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            double energy = 0, revenue = 0;
+
+            foreach (var s in sessions)
+            {
+                bool isActive = s.EndTime == DateTime.MinValue;
+                double.TryParse(s.Energy, out double e);
+
+                if (!isActive && e < ZeroEnergyThresholdKwh)
+                {
+                    summary.ZeroEnergySessions++;
+                    if (excludeZeroEnergy) continue;
+                }
+
+                summary.TotalSessions++;
+                energy += e;
+                if (double.TryParse(s.Fee, out double r)) revenue += r;
+                if (!string.IsNullOrEmpty(s.UserId)) users.Add(s.UserId);
+
+                if (isActive) summary.ActiveSessions++;
+                else          summary.CompletedSessions++;
+            }
+
+            summary.TotalEnergyKwh  = Math.Round(energy, 3);
+            summary.TotalRevenueInr = Math.Round(revenue, 2);
+            summary.UserCount       = users.Count;
+            return summary;
         }
 
         private static bool IsStatus(string status, string expected)
