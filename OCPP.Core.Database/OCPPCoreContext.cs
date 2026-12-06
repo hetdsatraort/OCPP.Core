@@ -517,6 +517,16 @@ namespace OCPP.Core.Database
 
                 entity.Property(e => e.AdditionalInfo3).HasMaxLength(200);
 
+                // Keep the existing (convention) FK index explicitly, so adding the filtered index below on the same
+                // column doesn't make EF drop it.
+                entity.HasIndex(e => e.ChargingSessionId);
+
+                // A charging session is debited at most once (app stop, limit auto-stop, auto-close and zero-energy
+                // close all write one Debit row per session). Racing paths used to write two.
+                entity.HasIndex(e => e.ChargingSessionId, "IX_WalletTransactionLogs_SessionDebit")
+                    .IsUnique()
+                    .HasFilter("[ChargingSessionId] IS NOT NULL AND [TransactionType] = 'Debit' AND [Active] = 1");
+
                 entity.HasOne<EVCDTO.Users>()
                     .WithMany()
                     .HasForeignKey(d => d.UserId)

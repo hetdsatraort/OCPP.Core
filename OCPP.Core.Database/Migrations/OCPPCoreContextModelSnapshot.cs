@@ -568,6 +568,10 @@ namespace OCPP.Core.Database.Migrations
 
                     b.HasIndex("VehicleId");
 
+                    b.HasIndex(new[] { "TransactionId" }, "IX_ChargingSessions_TransactionId_Active")
+                        .IsUnique()
+                        .HasFilter("[TransactionId] IS NOT NULL AND [Active] = 1");
+
                     b.ToTable("ChargingSessions");
                 });
 
@@ -1431,6 +1435,10 @@ namespace OCPP.Core.Database.Migrations
                     b.HasIndex("ChargingSessionId");
 
                     b.HasIndex("UserId");
+
+                    b.HasIndex(new[] { "ChargingSessionId" }, "IX_WalletTransactionLogs_SessionDebit")
+                        .IsUnique()
+                        .HasFilter("[ChargingSessionId] IS NOT NULL AND [TransactionType] = 'Debit' AND [Active] = 1");
 
                     b.ToTable("WalletTransactionLogs");
                 });

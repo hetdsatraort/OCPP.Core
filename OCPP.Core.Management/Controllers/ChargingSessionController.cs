@@ -33,22 +33,24 @@ namespace OCPP.Core.Management.Controllers
         private readonly IGunStatusSyncService _gunStatusSyncService;
         private static readonly SemaphoreSlim _sessionLimitCheckLock = new SemaphoreSlim(1, 1);
 
-        // Charge point + connector pairs with a start request still running. A start can take ~2 min
-        // (RemoteStart wait + transaction poll) and no session row exists until the end, so without
-        // this, retries/reloads/second tabs in that window all bind to the same new transaction.
-        // Per process only: the unique index on ChargingSessions.TransactionId covers multiple instances.
-        private static readonly ConcurrentDictionary<string, byte> _startsInProgress = new ConcurrentDictionary<string, byte>();
+        // Operations still running, so a retry / reload / second tab can't run the same one twice:
+        //  - "start:{chargePoint}_{connector}": a start can take ~2 min (RemoteStart wait + transaction
+        //    poll) and no session row exists until the end, so parallel starts bound to one transaction.
+        //  - "end:{sessionId}": two stops of one session could both pass the "already billed" check.
+        // Per process only: the unique indexes on ChargingSessions.TransactionId and on session debits in
+        // WalletTransactionLogs cover multiple instances.
+        private static readonly ConcurrentDictionary<string, byte> _operationsInProgress = new ConcurrentDictionary<string, byte>();
 
-        private sealed class StartInProgressGuard : IDisposable
+        private sealed class InProgressGuard : IDisposable
         {
             private readonly string _key;
-            private StartInProgressGuard(string key) => _key = key;
+            private InProgressGuard(string key) => _key = key;
 
-            /// <summary>Returns null when a start is already running for this key.</summary>
-            public static StartInProgressGuard TryAcquire(string key) =>
-                _startsInProgress.TryAdd(key, 0) ? new StartInProgressGuard(key) : null;
+            /// <summary>Returns null when the operation is already running for this key.</summary>
+            public static InProgressGuard TryAcquire(string key) =>
+                _operationsInProgress.TryAdd(key, 0) ? new InProgressGuard(key) : null;
 
-            public void Dispose() => _startsInProgress.TryRemove(_key, out _);
+            public void Dispose() => _operationsInProgress.TryRemove(_key, out _);
         }
 
         public ChargingSessionController(
@@ -149,7 +151,7 @@ namespace OCPP.Core.Management.Controllers
                 }
 
                 // Only one start at a time per connector; released when this request finishes.
-                using var startGuard = StartInProgressGuard.TryAcquire($"{chargePoint.ChargePointId}_{request.ConnectorId}");
+                using var startGuard = InProgressGuard.TryAcquire($"start:{chargePoint.ChargePointId}_{request.ConnectorId}");
                 if (startGuard == null)
                 {
                     _logger.LogWarning($"StartChargingSession: Blocked — a start is already in progress for {chargePoint.ChargePointId}/{request.ConnectorId} (user {userId})");
@@ -598,6 +600,18 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
+                // One stop per session at a time (double tap, retry, second tab); released when this request ends
+                using var endGuard = InProgressGuard.TryAcquire($"end:{session.RecId}");
+                if (endGuard == null)
+                {
+                    _logger.LogWarning($"EndChargingSession: Blocked — session {session.RecId} is already being stopped");
+                    return Ok(new ChargingSessionResponseDto
+                    {
+                        Success = false,
+                        Message = "This session is already being stopped. Please wait a moment."
+                    });
+                }
+
                 // Verify user exists
                 var user = await _dbContext.Users.FirstOrDefaultAsync(u => u.RecId == session.UserId && u.Active == 1);
                 if (user == null)
@@ -878,7 +892,27 @@ namespace OCPP.Core.Management.Controllers
                 session.UpdatedOn = DateTime.UtcNow;
                 user.CreditBalance = newBalance.ToString("F2");
                 user.UpdatedOn = DateTime.UtcNow;
-                await _dbContext.SaveChangesAsync();
+                try
+                {
+                    await _dbContext.SaveChangesAsync();
+                }
+                catch (DbUpdateException dbEx)
+                {
+                    // IX_WalletTransactionLogs_SessionDebit: another request/instance billed this session between our
+                    // check above and this save. Nothing from this request was saved (single SaveChanges).
+                    bool billedElsewhere = await _dbContext.WalletTransactionLogs.AsNoTracking()
+                        .AnyAsync(w => w.ChargingSessionId == session.RecId && w.TransactionType == "Debit" &&
+                                       w.Active == 1 && w.RecId != walletTransaction.RecId);
+                    if (!billedElsewhere)
+                        throw;
+
+                    _logger.LogWarning(dbEx, $"EndChargingSession: Session {session.RecId} was billed concurrently. Duplicate charge prevented.");
+                    return Ok(new ChargingSessionResponseDto
+                    {
+                        Success = false,
+                        Message = "This session has already been ended and billed."
+                    });
+                }
 
                 _logger.LogInformation($"Charging session ended: {session.RecId} (Txn: {session.TransactionId}). Energy: {energyTransmitted:F3}kWh, Fee: ₹{totalFee:F2}, Balance: ₹{newBalance:F2}");
 
@@ -2092,10 +2126,29 @@ namespace OCPP.Core.Management.Controllers
                             if (!chargePointsDict.TryGetValue(chargingStation.ChargingPointId, out var chargePoint))
                                 continue;
 
+                            // `session` is from the snapshot taken at the start of this run — re-read it, the
+                            // user may have ended (and paid for) it since.
+                            var liveStateBeforeStop = await GetLiveSessionBillingStateAsync(session.RecId);
+                            if (liveStateBeforeStop != LiveSessionBillingState.OpenNotBilled)
+                            {
+                                _logger.LogInformation("Auto-stop: skipping session {SessionId} — it is {State} in the DB",
+                                    session.RecId, liveStateBeforeStop);
+                                continue;
+                            }
+
                             var ocppResult = await CallOCPPStopTransaction(chargingStation.ChargingPointId, connectorId, session.TransactionId);
 
                             if (ocppResult.Success)
                             {
+                                // The stop can wait up to 60s on the charger: check again right before billing
+                                var liveStateAfterStop = await GetLiveSessionBillingStateAsync(session.RecId);
+                                if (liveStateAfterStop != LiveSessionBillingState.OpenNotBilled)
+                                {
+                                    _logger.LogInformation("Auto-stop: session {SessionId} was {State} while stopping the charger — not billing it here",
+                                        session.RecId, liveStateAfterStop);
+                                    continue;
+                                }
+
                                 // Update session status
                                 session.EndTime = DateTime.UtcNow;
                                 session.UpdatedOn = DateTime.UtcNow;
@@ -2371,6 +2424,27 @@ namespace OCPP.Core.Management.Controllers
                             if (!transaction.StopTime.HasValue)
                                 continue;
 
+                            // `session` is from the snapshot taken at the start of this run — re-read it right
+                            // before billing: the user may have ended (and paid for) it since.
+                            var liveState = await GetLiveSessionBillingStateAsync(session.RecId);
+                            if (liveState == LiveSessionBillingState.Closed)
+                            {
+                                _logger.LogInformation("Auto-close: session {SessionId} was already ended — skipping", session.RecId);
+                                continue;
+                            }
+                            if (liveState == LiveSessionBillingState.OpenAlreadyBilled)
+                            {
+                                // Open but already charged (e.g. reopened by the old stale SoC write): close it
+                                // without a second debit. Only these columns are written, the billed ones stay.
+                                _logger.LogWarning("Auto-close: session {SessionId} is open but already billed — closing without charging again", session.RecId);
+                                session.EndTime = transaction.StopTime.Value;
+                                session.UpdatedOn = DateTime.UtcNow;
+                                session.StopReason = SessionStopReasons.SystemClosed;
+                                session.StopReasonDetail = "Already billed; closed without a second charge.";
+                                orphanSessionsClosed.Add(session.RecId);
+                                continue;
+                            }
+
                             // Session is still active but the OCPP transaction has been stopped — close the session
                             _logger.LogWarning("Session {SessionId} is still active but its OCPP transaction {TransactionId} was stopped at {StopTime}. Auto-closing session.",
                                 session.RecId, session.TransactionId, transaction.StopTime);
@@ -2473,13 +2547,10 @@ namespace OCPP.Core.Management.Controllers
                         }
                     }
 
-                    // Batch save Check 2 updates
-                    if (walletsToAddCheck2.Any() || usersToUpdateCheck2.Any())
-                    {
-                        _dbContext.WalletTransactionLogs.AddRange(walletsToAddCheck2);
-                        _dbContext.Users.UpdateRange(usersToUpdateCheck2);
-                        await _dbContext.SaveChangesAsync();
-                    }
+                    // Batch save Check 2 updates (also saves sessions closed without a charge above)
+                    _dbContext.WalletTransactionLogs.AddRange(walletsToAddCheck2);
+                    _dbContext.Users.UpdateRange(usersToUpdateCheck2);
+                    await _dbContext.SaveChangesAsync();
 
                     // Check 3: Active sessions (with or without a TransactionId) that have delivered zero energy for >= 3 minutes
                     var zeroEnergyThreshold = DateTime.UtcNow.AddMinutes(-3);
@@ -2559,6 +2630,16 @@ namespace OCPP.Core.Management.Controllers
 
                                 currentMeter = connectorStatus.LastMeter.Value;
                                 meterBaselineStr = meterBaseline.ToString("F3");
+                            }
+
+                            // `session` is from the snapshot taken at the start of this run — don't overwrite a
+                            // session the user ended (and was billed for) meanwhile with a ₹0 close.
+                            var liveZeroState = await GetLiveSessionBillingStateAsync(session.RecId);
+                            if (liveZeroState != LiveSessionBillingState.OpenNotBilled)
+                            {
+                                _logger.LogInformation("Zero-energy close: skipping session {SessionId} — it is {State} in the DB",
+                                    session.RecId, liveZeroState);
+                                continue;
                             }
 
                             _logger.LogWarning("Session {SessionId} (OCPP Txn: {TransactionId}) has been running for {Duration:F1} min with zero energy delivered. Auto-closing.",
@@ -3097,6 +3178,38 @@ namespace OCPP.Core.Management.Controllers
                          .FirstOrDefaultAsync();
         }
 
+        private enum LiveSessionBillingState
+        {
+            /// <summary>Still open in the DB and not charged yet: safe to close and bill.</summary>
+            OpenNotBilled,
+            /// <summary>Still open in the DB but a debit already exists: close it without charging again.</summary>
+            OpenAlreadyBilled,
+            /// <summary>Already ended / deactivated in the DB (e.g. the user stopped it meanwhile): leave it alone.</summary>
+            Closed
+        }
+
+        /// <summary>
+        /// Reads the session's CURRENT state from the DB, bypassing the snapshot CheckSessionLimits loaded at
+        /// the start of its run (which can be minutes old while it waits on chargers). Background closes
+        /// must call this right before billing so they never bill a session the user already ended and paid.
+        /// </summary>
+        private async Task<LiveSessionBillingState> GetLiveSessionBillingStateAsync(string sessionId)
+        {
+            var live = await _dbContext.ChargingSessions
+                .AsNoTracking()
+                .Where(s => s.RecId == sessionId)
+                .Select(s => new { s.Active, s.EndTime })
+                .FirstOrDefaultAsync();
+
+            if (live == null || live.Active != 1 || live.EndTime != DateTime.MinValue)
+                return LiveSessionBillingState.Closed;
+
+            bool hasDebit = await _dbContext.WalletTransactionLogs
+                .AnyAsync(w => w.ChargingSessionId == sessionId && w.TransactionType == "Debit" && w.Active == 1);
+
+            return hasDebit ? LiveSessionBillingState.OpenAlreadyBilled : LiveSessionBillingState.OpenNotBilled;
+        }
+
         private async Task<(bool Success, string Message)> CallOCPPStartTransaction(string chargePointId, int connectorId, string chargeTagId)
         {
             string serverApiUrl = _config.GetValue<string>("ServerApiUrl");
@@ -3571,7 +3684,15 @@ namespace OCPP.Core.Management.Controllers
                         session.SoCLastUpdate = socResult.Timestamp;
                         session.SoCEnd = socResult.SoC;
                     }
-                    _dbContext.ChargingSessions.Update(session);
+                    // Write ONLY the SoC columns. `session` can be a snapshot loaded at the start of a
+                    // CheckSessionLimits run; Update() would write every column back and could reopen a
+                    // session the user ended meanwhile (EndTime → MinValue), which then got billed twice.
+                    if (_dbContext.Entry(session).State == EntityState.Detached)
+                        _dbContext.ChargingSessions.Attach(session);
+                    var sessionEntry = _dbContext.Entry(session);
+                    sessionEntry.Property(s => s.SoCStart).IsModified = true;
+                    sessionEntry.Property(s => s.SoCEnd).IsModified = true;
+                    sessionEntry.Property(s => s.SoCLastUpdate).IsModified = true;
                     await _dbContext.SaveChangesAsync();
                     batteryIncrease = socResult.SoC.Value - session.SoCStart.Value;
                     result.LimitStatus.BatteryIncrease = Math.Round(batteryIncrease.Value, 1);
