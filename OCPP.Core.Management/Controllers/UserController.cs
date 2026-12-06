@@ -628,65 +628,36 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
-                // Read-balance-then-insert must be atomic per user. The no-op UPDATE takes a
-                // write lock on the user's row (SQL Server row lock / SQLite write lock), so a
-                // concurrent adjustment for the same user waits here until we commit instead of
-                // reading the same previous balance. Disposing without commit rolls back.
+                // Read-balance-then-insert must be atomic per user: WalletLedger locks the user's wallet for
+                // this transaction, so a concurrent wallet write for the same user (session billing, top-up)
+                // waits instead of reading the same previous balance. Disposing without commit rolls back.
                 await using var dbTransaction = await _dbContext.Database.BeginTransactionAsync();
-                await _dbContext.Database.ExecuteSqlInterpolatedAsync(
-                    $"UPDATE Users SET UpdatedOn = UpdatedOn WHERE RecId = {request.UserId}");
-
-                // Get current balance
-                var lastTransaction = await _dbContext.WalletTransactionLogs
-                    .Where(w => w.UserId == request.UserId)
-                    .OrderByDescending(w => w.CreatedOn)
-                    .FirstOrDefaultAsync();
-
-                decimal previousBalance = 0;
-                if (lastTransaction != null && decimal.TryParse(lastTransaction.CurrentCreditBalance, out var lastBalance))
-                {
-                    previousBalance = lastBalance;
-                }
+                await WalletLedger.LockUserAsync(_dbContext, request.UserId);
+                decimal previousBalance = await WalletLedger.GetBalanceAsync(_dbContext, request.UserId);
 
                 // For Debit, subtract; for Credit, add
-                decimal newBalance;
-                if (request.TransactionType?.Equals("Debit", StringComparison.OrdinalIgnoreCase) == true)
+                bool isDebit = request.TransactionType?.Equals("Debit", StringComparison.OrdinalIgnoreCase) == true;
+                if (isDebit && request.Amount > previousBalance)
                 {
-                    if (request.Amount > previousBalance)
+                    return Ok(new AuthResponseDto
                     {
-                        return Ok(new AuthResponseDto
-                        {
-                            Success = false,
-                            Message = "Insufficient balance for debit"
-                        });
-                    }
-                    newBalance = previousBalance - request.Amount;
-                }
-                else
-                {
-                    newBalance = previousBalance + request.Amount;
+                        Success = false,
+                        Message = "Insufficient balance for debit"
+                    });
                 }
 
-                // Create transaction log
-                var walletLog = new WalletTransactionLog
-                {
-                    RecId = Guid.NewGuid().ToString(),
-                    UserId = request.UserId,
-                    PreviousCreditBalance = previousBalance.ToString("F2"),
-                    CurrentCreditBalance = newBalance.ToString("F2"),
-                    TransactionType = request.TransactionType,
-                    PaymentRecId = request.PaymentRecId,
-                    AdditionalInfo1 = request.AdditionalInfo1,
-                    AdditionalInfo2 = request.AdditionalInfo2,
-                    AdditionalInfo3 = request.AdditionalInfo3,
-                    Active = 1,
-                    CreatedOn = DateTime.UtcNow,
-                    UpdatedOn = DateTime.UtcNow
-                };
-
-                _dbContext.WalletTransactionLogs.Add(walletLog);
-                await _dbContext.SaveChangesAsync();
+                var walletLog = await WalletLedger.PostAsync(_dbContext, request.UserId,
+                    isDebit ? -request.Amount : request.Amount,
+                    new WalletTransactionLog
+                    {
+                        TransactionType = request.TransactionType,
+                        PaymentRecId = request.PaymentRecId,
+                        AdditionalInfo1 = request.AdditionalInfo1,
+                        AdditionalInfo2 = request.AdditionalInfo2,
+                        AdditionalInfo3 = request.AdditionalInfo3
+                    });
                 await dbTransaction.CommitAsync();
+                decimal newBalance = decimal.Parse(walletLog.CurrentCreditBalance);
 
                 _logger.LogInformation($"Wallet credits added for user: {request.UserId}, Amount: {request.Amount}");
 

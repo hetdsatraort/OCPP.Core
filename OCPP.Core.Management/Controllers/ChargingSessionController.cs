@@ -676,13 +676,40 @@ namespace OCPP.Core.Management.Controllers
                     connectorId,
                     session.TransactionId);
 
-                if (!ocppResult.Success)
-                {
-                    _logger.LogWarning($"OCPP stop transaction failed: {ocppResult.Message}. Continuing with database update.");
-                }
+                // The OCPP server reports when the transaction was already closed: the charger ended
+                // it (EV unplugged / stopped at charger) and the app is only closing the session.
+                bool chargerAlreadyStopped = ocppResult.Status == "NoOpenTransaction" || ocppResult.Status == "Superseded";
 
                 // Wait for transaction to be updated in database
                 await Task.Delay(1000);
+
+                // The charger did not confirm the stop (timeout / rejected / offline / error). Closing and billing
+                // now would use a stale meter while the car may keep charging unbilled — keep the session open.
+                // Once the charger reports the stop, the session-limit monitor (check 2) closes and bills it from
+                // the transaction's real final meter reading.
+                if (!ocppResult.Success && !chargerAlreadyStopped && session.TransactionId.HasValue)
+                {
+                    bool transactionStoppedInDb = await _dbContext.Transactions
+                        .AsNoTracking()
+                        .AnyAsync(t => t.TransactionId == session.TransactionId.Value && t.StopTime.HasValue);
+
+                    if (!transactionStoppedInDb)
+                    {
+                        _logger.LogWarning($"EndChargingSession: charger did not confirm stop for session {session.RecId} (Txn {session.TransactionId}): {ocppResult.Status} - {ocppResult.Message}. Session left open.");
+                        return Ok(new ChargingSessionResponseDto
+                        {
+                            Success = false,
+                            Message = "We couldn't confirm the stop with the charger. Your session is still active — please try again, or stop charging at the charger / unplug. It will be closed and billed automatically once the charger reports the stop."
+                        });
+                    }
+
+                    _logger.LogInformation($"EndChargingSession: stop not confirmed ({ocppResult.Status}) but transaction {session.TransactionId} is already stopped in the DB — closing session.");
+                    chargerAlreadyStopped = true;
+                }
+                else if (!ocppResult.Success)
+                {
+                    _logger.LogWarning($"OCPP stop transaction failed: {ocppResult.Message}. Continuing with database update.");
+                }
 
                 // Get actual meter readings - use multiple sources for accuracy
                 double startReading = 0;
@@ -764,24 +791,23 @@ namespace OCPP.Core.Management.Controllers
                     _logger.LogInformation("EndChargingSession => No recent SoC data available for final capture");
                 }
 
+                // Bill at the tariff locked in when the session started (what the customer saw), same as the
+                // automatic closes; the gun's current tariff is only a fallback for sessions without one.
                 double tariff = 0;
-                if (chargingGun != null && !string.IsNullOrEmpty(chargingGun.ChargerTariff) &&
+                if (double.TryParse(session.ChargingTariff, out double sessionTariff) && sessionTariff > 0)
+                {
+                    tariff = sessionTariff;
+                    _logger.LogInformation($"Using tariff locked at session start: ₹{tariff:F2}/kWh");
+                }
+                else if (chargingGun != null && !string.IsNullOrEmpty(chargingGun.ChargerTariff) &&
                     double.TryParse(chargingGun.ChargerTariff, out double gunTariff))
                 {
                     tariff = gunTariff;
-                    _logger.LogInformation($"Using tariff from charging gun: ₹{tariff:F2}/kWh");
-                }
-                else if (double.TryParse(session.ChargingTariff, out double sessionTariff))
-                {
-                    tariff = sessionTariff;
-                    _logger.LogInformation($"Using tariff from session: ₹{tariff:F2}/kWh");
+                    _logger.LogWarning($"Session {session.RecId} has no start tariff; using current gun tariff: ₹{tariff:F2}/kWh");
                 }
 
                 // Update session with end details
                 session.EndTime = actualEndTime;
-                // The OCPP server reports when the transaction was already closed: the charger ended
-                // it (EV unplugged / stopped at charger) and the app is only closing the session.
-                bool chargerAlreadyStopped = ocppResult.Status == "NoOpenTransaction" || ocppResult.Status == "Superseded";
                 session.StopReason = chargerAlreadyStopped ? SessionStopReasons.ChargerEnded : SessionStopReasons.AppStop;
                 session.StopReasonDetail = chargerAlreadyStopped ? "The charger had already stopped when the app closed the session." : null;
                 session.EndMeterReading = endReading.ToString("F3");
@@ -848,53 +874,32 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
-                // Get current wallet balance
-                var lastTransaction = await _dbContext.WalletTransactionLogs
-                    .Where(w => w.UserId == session.UserId && w.Active == 1)
-                    .OrderByDescending(w => w.CreatedOn)
-                    .FirstOrDefaultAsync();
-
-                decimal previousBalance = 0;
-                if (lastTransaction != null && decimal.TryParse(lastTransaction.CurrentCreditBalance, out var lastBalance))
-                {
-                    previousBalance = lastBalance;
-                }
-
-                // Calculate new balance (allow negative balances)
-                decimal newBalance = previousBalance - totalFee;
-
-                // Log if balance goes negative
-                if (newBalance < 0)
-                {
-                    _logger.LogWarning($"User {session.UserId} balance went negative. Previous: ₹{previousBalance:F2}, Fee: ₹{totalFee:F2}, New: ₹{newBalance:F2}");
-                }
-
-                // Create wallet transaction log for charging payment
+                // Charging payment: posted against the balance read under the user's wallet lock, saved together
+                // with the session close in one transaction (WalletLedger).
                 var walletTransaction = new Database.EVCDTO.WalletTransactionLog
                 {
-                    RecId = Guid.NewGuid().ToString(),
-                    UserId = session.UserId,
-                    PreviousCreditBalance = previousBalance.ToString("F2"),
-                    CurrentCreditBalance = newBalance.ToString("F2"),
                     TransactionType = "Debit",
                     ChargingSessionId = session.RecId,
                     AdditionalInfo1 = billedDuplicateOf != null
                         ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
                         : $"Charging at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
                     AdditionalInfo2 = $"Energy: {energyTransmitted:F3} kWh @ ₹{tariff:F2}/kWh = ₹{totalFee:F2}",
-                    AdditionalInfo3 = $"Meter: {startReading:F3} → {endReading:F3} kWh | Duration: {duration.TotalMinutes:F0}min",
-                    Active = 1,
-                    CreatedOn = DateTime.UtcNow,
-                    UpdatedOn = DateTime.UtcNow
+                    AdditionalInfo3 = $"Meter: {startReading:F3} → {endReading:F3} kWh | Duration: {duration.TotalMinutes:F0}min"
                 };
 
-                _dbContext.WalletTransactionLogs.Add(walletTransaction);
                 session.UpdatedOn = DateTime.UtcNow;
-                user.CreditBalance = newBalance.ToString("F2");
-                user.UpdatedOn = DateTime.UtcNow;
+                decimal previousBalance;
+                decimal newBalance;
                 try
                 {
-                    await _dbContext.SaveChangesAsync();
+                    await WalletLedger.PostAsync(_dbContext, session.UserId, -totalFee, walletTransaction);
+                    previousBalance = decimal.Parse(walletTransaction.PreviousCreditBalance);
+                    newBalance = decimal.Parse(walletTransaction.CurrentCreditBalance);
+
+                    if (newBalance < 0)
+                    {
+                        _logger.LogWarning($"User {session.UserId} balance went negative. Previous: ₹{previousBalance:F2}, Fee: ₹{totalFee:F2}, New: ₹{newBalance:F2}");
+                    }
                 }
                 catch (DbUpdateException dbEx)
                 {
@@ -1069,7 +1074,7 @@ namespace OCPP.Core.Management.Controllers
                                 .FirstOrDefaultAsync(ct => ct.RecId == chargingGun.ChargerTypeId && ct.Active == 1);
                         }
 
-                        // Use tariff from charging gun (most accurate)
+                        // Gun's current tariff: only a fallback (below)
                         if (!string.IsNullOrEmpty(chargingGun.ChargerTariff) &&
                             double.TryParse(chargingGun.ChargerTariff, out double gunTariff))
                         {
@@ -1080,8 +1085,8 @@ namespace OCPP.Core.Management.Controllers
                     }
                 }
 
-                // Fallback to session tariff if gun tariff not available
-                if (actualTariff == 0 && double.TryParse(session.ChargingTariff, out double sessionTariff))
+                // The session is billed at the tariff locked in at start, so show that one
+                if (double.TryParse(session.ChargingTariff, out double sessionTariff) && sessionTariff > 0)
                 {
                     actualTariff = sessionTariff;
                 }
@@ -2075,26 +2080,12 @@ namespace OCPP.Core.Management.Controllers
                 var connectorStatusesDict = connectorStatusesList
                     .ToDictionary(cs => $"{cs.ChargePointId}_{cs.ConnectorId}", cs => cs);
 
-                var usersDict = await _dbContext.Users
-                    .Where(u => userIds.Contains(u.RecId))
-                    .ToDictionaryAsync(u => u.RecId, u => u);
-
-                // Get last wallet transactions for all users in one query
-                var lastWalletTransactions = await _dbContext.WalletTransactionLogs
-                    .Where(w => userIds.Contains(w.UserId) && w.Active == 1)
-                    .GroupBy(w => w.UserId)
-                    .Select(g => g.OrderByDescending(w => w.CreatedOn).FirstOrDefault())
-                    .ToListAsync();
-                var walletBalancesDict = lastWalletTransactions
-                    .Where(w => w != null)
-                    .ToDictionary(w => w.UserId, w => w.CurrentCreditBalance);
+                // Wallet balances are NOT preloaded: this run can last minutes (each OCPP stop can wait 60s),
+                // so every debit is posted through WalletLedger against the user's current balance instead.
 
                 var violatedSessions = new List<SessionLimitCheckDto>();
                 var autoStoppedSessions = new List<string>();
-                var walletsToAdd = new List<Database.EVCDTO.WalletTransactionLog>();
-                var usersToUpdate = new List<Database.EVCDTO.Users>();
-                // OCPP transaction -> session billed for it during this run (debits are saved in batches,
-                // so duplicates in the same run would not see each other in the DB yet)
+                // OCPP transaction -> session billed for it during this run
                 var billedTxnsThisRun = new Dictionary<int, string>();
 
                 foreach (var session in activeSessions)
@@ -2200,43 +2191,6 @@ namespace OCPP.Core.Management.Controllers
                                     billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
                                 }
 
-                                // Get balance from pre-loaded data
-                                decimal previousBalance = 0;
-                                if (walletBalancesDict.TryGetValue(session.UserId, out var balanceStr) &&
-                                    decimal.TryParse(balanceStr, out var lastBalance))
-                                {
-                                    previousBalance = lastBalance;
-                                }
-
-                                // Always debit, even if balance goes negative
-                                decimal newBalance = previousBalance - totalFee;
-
-                                // Log if balance goes negative
-                                if (newBalance < 0)
-                                {
-                                    _logger.LogWarning("Auto-stopped session {SessionId} - Balance went negative. Previous: ₹{Previous:F2}, Fee: ₹{Fee:F2}, New: ₹{New:F2}",
-                                        session.RecId, previousBalance, totalFee, newBalance);
-                                }
-
-                                // Create wallet transaction log for auto-stopped charging payment
-                                var walletTransaction = new Database.EVCDTO.WalletTransactionLog
-                                {
-                                    RecId = Guid.NewGuid().ToString(),
-                                    UserId = session.UserId,
-                                    PreviousCreditBalance = previousBalance.ToString("F2"),
-                                    CurrentCreditBalance = newBalance.ToString("F2"),
-                                    TransactionType = "Debit",
-                                    ChargingSessionId = session.RecId,
-                                    AdditionalInfo1 = billedDuplicateOf != null
-                                        ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
-                                        : $"Auto-stopped at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
-                                    AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{session.ChargingTariff}/kWh = ₹{totalFee:F2}",
-                                    AdditionalInfo3 = $"Limit Violations: {string.Join(", ", limitCheck.ViolatedLimits)}",
-                                    Active = 1,
-                                    CreatedOn = DateTime.UtcNow,
-                                    UpdatedOn = DateTime.UtcNow
-                                };
-
                                 var socResult = await GetCachedSoC(chargingStation.ChargingPointId, int.Parse(chargingGun.ConnectorId), maxAgeMinutes: 5);
                                 if (socResult.Success && socResult.SoC.HasValue)
                                 {
@@ -2259,22 +2213,29 @@ namespace OCPP.Core.Management.Controllers
                                     _logger.LogInformation("EndChargingSession => No recent SoC data available for final capture");
                                 }
 
-                                walletsToAdd.Add(walletTransaction);
-                                _logger.LogInformation("Auto-stopped session {SessionId} - Debited ₹{Fee:F2}, New balance: ₹{Balance:F2}",
-                                    session.RecId, totalFee, newBalance);
-
                                 session.UpdatedOn = DateTime.UtcNow;
 
-                                if (usersDict.TryGetValue(session.UserId, out var user))
-                                {
-                                    user.CreditBalance = newBalance.ToString("F2");
-                                    user.UpdatedOn = DateTime.UtcNow;
-                                    if (!usersToUpdate.Contains(user))
-                                        usersToUpdate.Add(user);
-                                }
+                                // Always debit, even if balance goes negative. Posted against the user's CURRENT
+                                // balance under the wallet lock and saved together with the session close.
+                                var walletTransaction = await WalletLedger.PostAsync(_dbContext, session.UserId, -totalFee,
+                                    new Database.EVCDTO.WalletTransactionLog
+                                    {
+                                        TransactionType = "Debit",
+                                        ChargingSessionId = session.RecId,
+                                        AdditionalInfo1 = billedDuplicateOf != null
+                                            ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
+                                            : $"Auto-stopped at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
+                                        AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{session.ChargingTariff}/kWh = ₹{totalFee:F2}",
+                                        AdditionalInfo3 = $"Limit Violations: {string.Join(", ", limitCheck.ViolatedLimits)}"
+                                    });
 
-                                // Update the in-memory balance cache for subsequent operations
-                                walletBalancesDict[session.UserId] = newBalance.ToString("F2");
+                                if (decimal.TryParse(walletTransaction.CurrentCreditBalance, out var newBalance) && newBalance < 0)
+                                {
+                                    _logger.LogWarning("Auto-stopped session {SessionId} - Balance went negative. Previous: ₹{Previous}, Fee: ₹{Fee:F2}, New: ₹{New:F2}",
+                                        session.RecId, walletTransaction.PreviousCreditBalance, totalFee, newBalance);
+                                }
+                                _logger.LogInformation("Auto-stopped session {SessionId} - Debited ₹{Fee:F2}, New balance: ₹{Balance}",
+                                    session.RecId, totalFee, walletTransaction.CurrentCreditBalance);
 
                                 autoStoppedSessions.Add(session.RecId);
 
@@ -2289,16 +2250,10 @@ namespace OCPP.Core.Management.Controllers
                         catch (Exception stopEx)
                         {
                             _logger.LogError(stopEx, "Error auto-stopping session {SessionId}", session.RecId);
+                            // Don't let a later save persist this session's close without its wallet entry
+                            await DiscardSessionChangesAsync(session);
                         }
                     }
-                }
-
-                // Batch save all limit violation updates
-                if (walletsToAdd.Any() || usersToUpdate.Any())
-                {
-                    _dbContext.WalletTransactionLogs.AddRange(walletsToAdd);
-                    _dbContext.Users.UpdateRange(usersToUpdate);
-                    await _dbContext.SaveChangesAsync();
                 }
 
                 var cutoffTime = DateTime.UtcNow.AddMinutes(-1);
@@ -2411,8 +2366,6 @@ namespace OCPP.Core.Management.Controllers
                     }
 
                     // Check 2: Sessions that are still active but whose OCPP transaction has already been stopped
-                    var walletsToAddCheck2 = new List<Database.EVCDTO.WalletTransactionLog>();
-                    var usersToUpdateCheck2 = new List<Database.EVCDTO.Users>();
 
                     foreach (var session in activeSessions.Where(s => s.TransactionId.HasValue && !autoStoppedSessions.Contains(s.RecId)))
                     {
@@ -2496,46 +2449,21 @@ namespace OCPP.Core.Management.Controllers
                                 billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
                             }
 
-                            // Get balance from pre-loaded data
-                            decimal previousBalance = 0;
-                            if (walletBalancesDict.TryGetValue(session.UserId, out var balanceStr) &&
-                                decimal.TryParse(balanceStr, out var lb))
-                                previousBalance = lb;
+                            // Posted against the user's CURRENT balance under the wallet lock, saved together
+                            // with the session close
+                            var walletTx = await WalletLedger.PostAsync(_dbContext, session.UserId, -totalFee,
+                                new Database.EVCDTO.WalletTransactionLog
+                                {
+                                    TransactionType = "Debit",
+                                    ChargingSessionId = session.RecId,
+                                    AdditionalInfo1 = $"Session auto-closed - Balance Went Negative. OCPP transaction {session.TransactionId} already stopped",
+                                    AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{tariffValue}/kWh = ₹{totalFee:F2}",
+                                    AdditionalInfo3 = $"Meter: {startMeter:F3} → {endMeter:F3} kWh"
+                                });
 
-                            decimal newBalance = previousBalance - totalFee;
-
-                            if (newBalance < 0)
-                                _logger.LogWarning("Auto-closing orphan session {SessionId} - balance went negative. Previous: ₹{Previous:F2}, Fee: ₹{Fee:F2}, New: ₹{New:F2}",
-                                    session.RecId, previousBalance, totalFee, newBalance);
-
-                            var walletTx = new Database.EVCDTO.WalletTransactionLog
-                            {
-                                RecId = Guid.NewGuid().ToString(),
-                                UserId = session.UserId,
-                                PreviousCreditBalance = previousBalance.ToString("F2"),
-                                CurrentCreditBalance = newBalance.ToString("F2"),
-                                TransactionType = "Debit",
-                                ChargingSessionId = session.RecId,
-                                AdditionalInfo1 = $"Session auto-closed - Balance Went Negative. OCPP transaction {session.TransactionId} already stopped",
-                                AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{tariffValue}/kWh = ₹{totalFee:F2}",
-                                AdditionalInfo3 = $"Meter: {startMeter:F3} → {endMeter:F3} kWh",
-                                Active = 1,
-                                CreatedOn = DateTime.UtcNow,
-                                UpdatedOn = DateTime.UtcNow
-                            };
-
-                            walletsToAddCheck2.Add(walletTx);
-
-                            if (usersDict.TryGetValue(session.UserId, out var orphanUser))
-                            {
-                                orphanUser.CreditBalance = newBalance.ToString("F2");
-                                orphanUser.UpdatedOn = DateTime.UtcNow;
-                                if (!usersToUpdateCheck2.Contains(orphanUser))
-                                    usersToUpdateCheck2.Add(orphanUser);
-                            }
-
-                            // Update the in-memory balance cache
-                            walletBalancesDict[session.UserId] = newBalance.ToString("F2");
+                            if (decimal.TryParse(walletTx.CurrentCreditBalance, out var newBalance) && newBalance < 0)
+                                _logger.LogWarning("Auto-closing orphan session {SessionId} - balance went negative. Previous: ₹{Previous}, Fee: ₹{Fee:F2}, New: ₹{New:F2}",
+                                    session.RecId, walletTx.PreviousCreditBalance, totalFee, newBalance);
 
                             orphanSessionsClosed.Add(session.RecId);
                             _logger.LogInformation("Auto-closed orphan session {SessionId} (OCPP transaction {TransactionId} stopped at {StopTime})",
@@ -2544,12 +2472,12 @@ namespace OCPP.Core.Management.Controllers
                         catch (Exception ex)
                         {
                             _logger.LogError(ex, "Error auto-closing orphan active session {SessionId}", session.RecId);
+                            await DiscardSessionChangesAsync(session);
                         }
                     }
 
-                    // Batch save Check 2 updates (also saves sessions closed without a charge above)
-                    _dbContext.WalletTransactionLogs.AddRange(walletsToAddCheck2);
-                    _dbContext.Users.UpdateRange(usersToUpdateCheck2);
+                    // Save what isn't saved with a wallet entry: sessions closed without a charge above, and
+                    // check 1's transaction updates
                     await _dbContext.SaveChangesAsync();
 
                     // Check 3: Active sessions (with or without a TransactionId) that have delivered zero energy for >= 3 minutes
@@ -2568,8 +2496,6 @@ namespace OCPP.Core.Management.Controllers
                     var zeroEnergyTransactionsDict = await _dbContext.Transactions
                         .Where(t => zeroEnergyTxnIds.Contains(t.TransactionId))
                         .ToDictionaryAsync(t => t.TransactionId, t => t);
-
-                    var walletsToAddCheck3 = new List<Database.EVCDTO.WalletTransactionLog>();
 
                     foreach (var session in candidatesForZeroEnergyCheck)
                     {
@@ -2653,30 +2579,18 @@ namespace OCPP.Core.Management.Controllers
                             session.EnergyTransmitted = "0.00";
                             session.ChargingTotalFee = "0.00";
 
-                            // Get balance from pre-loaded data
-                            decimal zeroBalance = 0;
-                            if (walletBalancesDict.TryGetValue(session.UserId, out var balanceStr) &&
-                                decimal.TryParse(balanceStr, out var zb))
-                                zeroBalance = zb;
+                            // No charge — balance stays the same; a zero-debit record for auditability, saved
+                            // together with the session close against the user's current balance
+                            await WalletLedger.PostAsync(_dbContext, session.UserId, 0m,
+                                new Database.EVCDTO.WalletTransactionLog
+                                {
+                                    TransactionType = "Debit",
+                                    ChargingSessionId = session.RecId,
+                                    AdditionalInfo1 = $"Session auto-closed - zero energy delivered after {(DateTime.UtcNow - session.StartTime).TotalMinutes:F1} min at {chargingStation.ChargingPointId}",
+                                    AdditionalInfo2 = $"Energy: 0.000 kWh | No charge applied",
+                                    AdditionalInfo3 = $"Meter: {meterBaselineStr} → {meterBaselineStr} kWh | OCPP Txn: {session.TransactionId?.ToString() ?? "none"}"
+                                });
 
-                            // No charge — balance stays the same; log a zero-debit record for auditability
-                            var zeroWalletTx = new Database.EVCDTO.WalletTransactionLog
-                            {
-                                RecId = Guid.NewGuid().ToString(),
-                                UserId = session.UserId,
-                                PreviousCreditBalance = zeroBalance.ToString("F2"),
-                                CurrentCreditBalance = zeroBalance.ToString("F2"),
-                                TransactionType = "Debit",
-                                ChargingSessionId = session.RecId,
-                                AdditionalInfo1 = $"Session auto-closed - zero energy delivered after {(DateTime.UtcNow - session.StartTime).TotalMinutes:F1} min at {chargingStation.ChargingPointId}",
-                                AdditionalInfo2 = $"Energy: 0.000 kWh | No charge applied",
-                                AdditionalInfo3 = $"Meter: {meterBaselineStr} → {meterBaselineStr} kWh | OCPP Txn: {session.TransactionId?.ToString() ?? "none"}",
-                                Active = 1,
-                                CreatedOn = DateTime.UtcNow,
-                                UpdatedOn = DateTime.UtcNow
-                            };
-
-                            walletsToAddCheck3.Add(zeroWalletTx);
                             zeroEnergySessionsClosed.Add(session.RecId);
                             _logger.LogInformation("Auto-closed zero-energy session {SessionId} (OCPP Txn: {TransactionId})",
                                 session.RecId, session.TransactionId?.ToString() ?? "none");
@@ -2684,15 +2598,11 @@ namespace OCPP.Core.Management.Controllers
                         catch (Exception ex)
                         {
                             _logger.LogError(ex, "Error auto-closing zero-energy session {SessionId}", session.RecId);
+                            await DiscardSessionChangesAsync(session);
                         }
                     }
 
-                    // Batch save Check 3 updates
-                    if (walletsToAddCheck3.Any())
-                    {
-                        _dbContext.WalletTransactionLogs.AddRange(walletsToAddCheck3);
-                        await _dbContext.SaveChangesAsync();
-                    }
+                    // Check 3 closes are saved with their wallet entries (WalletLedger.PostAsync)
 
                     // Check 4: Transactions that are active that do not have a session linked to them.
                     // Grace period: StartChargingSession polls up to ~60s for the new transaction before it
@@ -3210,6 +3120,25 @@ namespace OCPP.Core.Management.Controllers
             return hasDebit ? LiveSessionBillingState.OpenAlreadyBilled : LiveSessionBillingState.OpenNotBilled;
         }
 
+        /// <summary>
+        /// After a failed close/bill in a CheckSessionLimits run: reload the session from the DB so its pending
+        /// in-memory changes (EndTime, fee, ...) can't be persisted by a later SaveChanges in the same run without
+        /// the matching wallet entry. The next run retries it.
+        /// </summary>
+        private async Task DiscardSessionChangesAsync(Database.EVCDTO.ChargingSession session)
+        {
+            try
+            {
+                var entry = _dbContext.Entry(session);
+                if (entry.State != EntityState.Detached)
+                    await entry.ReloadAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not discard pending changes of session {SessionId}", session.RecId);
+            }
+        }
+
         private async Task<(bool Success, string Message)> CallOCPPStartTransaction(string chargePointId, int connectorId, string chargeTagId)
         {
             string serverApiUrl = _config.GetValue<string>("ServerApiUrl");
@@ -3655,7 +3584,9 @@ namespace OCPP.Core.Management.Controllers
                 result.LimitStatus.EnergyConsumed = Math.Round(energyConsumed, 2);
             }
 
-            if (double.TryParse(chargingGun.ChargerTariff, out double tariff))
+            // Same tariff the session is billed at: the one locked at start (gun's current tariff only as fallback)
+            if ((double.TryParse(session.ChargingTariff, out double tariff) && tariff > 0) ||
+                double.TryParse(chargingGun.ChargerTariff, out tariff))
             {
                 currentCost = energyConsumed * tariff * 1.18;
                 result.LimitStatus.CurrentCost = Math.Round(currentCost, 2);

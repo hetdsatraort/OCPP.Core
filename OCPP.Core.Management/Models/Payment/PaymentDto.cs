@@ -42,6 +42,11 @@ namespace OCPP.Core.Management.Models.Payment
     {
         public string Status { get; set; }
         public string Message { get; set; }
+        /// <summary>Amount actually paid, in rupees, as reported by Razorpay (not the client). Required to credit.</summary>
+        public decimal? Amount { get; set; }
+        public string Currency { get; set; }
+        /// <summary>Razorpay payment status: captured / authorized</summary>
+        public string PaymentStatus { get; set; }
     }
 
     public class OrderDto

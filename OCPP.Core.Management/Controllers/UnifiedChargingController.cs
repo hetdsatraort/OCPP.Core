@@ -1667,9 +1667,10 @@ namespace OCPP.Core.Management.Controllers
             var startTime = GetDateTime(s, "StartTime") ?? DateTime.UtcNow;
             var endTime = GetDateTime(s, "EndTime");
 
-            // Same tariff precedence as GetChargingSessionDetails: gun's tariff, then the session's
-            double? tariff = ParseDouble(GetString(gunJson, "ChargerTariff"));
-            if (!(tariff > 0)) tariff = ParseDouble(GetString(s, "ChargingTariff"));
+            // Same tariff precedence as billing and GetChargingSessionDetails: the tariff locked at session
+            // start, then the gun's current tariff as a fallback
+            double? tariff = ParseDouble(GetString(s, "ChargingTariff"));
+            if (!(tariff > 0)) tariff = ParseDouble(GetString(gunJson, "ChargerTariff"));
 
             double? meterStart = ParseDouble(GetString(s, "StartMeterReading"));
             double? meterCurrent;

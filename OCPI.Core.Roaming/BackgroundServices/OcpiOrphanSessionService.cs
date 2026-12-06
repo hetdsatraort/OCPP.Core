@@ -1195,11 +1195,6 @@ namespace OCPI.Core.Roaming.BackgroundServices
                 await RefreshStaleSessionsFromPartnerAsync(staleSessions, partners, sessionService, httpFactory, ct);
             }
 
-            // Wallet/user data is only needed for the sessions we may bill this cycle
-            var allBillingUserIds = unbilledEndedSessions
-                .Select(s => s.UserId!)
-                .Distinct().ToList();
-
             // A received CDR is the partner's authoritative final cost (OcpiCdrService writes it
             // back onto the session), so it lets us bill without waiting out the grace period.
             var unbilledSessionIds = unbilledEndedSessions.Select(s => s.SessionId).ToList();
@@ -1212,21 +1207,11 @@ namespace OCPI.Core.Roaming.BackgroundServices
                   .ToHashSet()
                 : new HashSet<string>();
 
-            var walletBalancesDict = new Dictionary<string, string>();
-            if (allBillingUserIds.Any())
-            {
-                var lastTxns = await db.WalletTransactionLogs
-                    .Where(w => allBillingUserIds.Contains(w.UserId) && w.Active == 1)
-                    .GroupBy(w => w.UserId)
-                    .Select(g => g.OrderByDescending(w => w.CreatedOn).First())
-                    .ToListAsync(ct);
-
-                walletBalancesDict = lastTxns.ToDictionary(w => w.UserId, w => w.CurrentCreditBalance);
-            }
+            // Billing (E) does not preload wallet balances: each debit is posted through WalletLedger against
+            // the user's current balance, so a top-up or OCPP session billed meanwhile can't be overwritten.
 
             // Current wallet balance of users with an ACTIVE session, so a session is stopped once
-            // its running payable reaches what the user has left (same as OCPP sessions).
-            // Kept separate from walletBalancesDict, which billing (E) mutates as it debits.
+            // its running payable reaches what the user has left (same as OCPP sessions). Read-only.
             var activeUserIds = activeSessions
                 .Where(s => s.UserId != null)
                 .Select(s => s.UserId!)
@@ -1244,15 +1229,6 @@ namespace OCPI.Core.Roaming.BackgroundServices
                     if (decimal.TryParse(tx.CurrentCreditBalance, out var bal))
                         activeWalletBalances[tx.UserId] = bal;
             }
-
-            var usersDict = allBillingUserIds.Any()
-                ? await db.Users
-                      .Where(u => allBillingUserIds.Contains(u.RecId))
-                      .ToDictionaryAsync(u => u.RecId, ct)
-                : new Dictionary<string, OCPP.Core.Database.EVCDTO.Users>();
-
-            var walletsToAdd = new List<OCPP.Core.Database.EVCDTO.WalletTransactionLog>();
-            var usersToUpdate = new List<OCPP.Core.Database.EVCDTO.Users>();
 
             int completedCount = 0;
             int limitStoppedCount = 0;
@@ -1414,9 +1390,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
                 if (!hasCdr && DateTime.UtcNow - endedAt < _partnerBillingGrace)
                     continue;
 
-                bool billed = await ApplyPartnerSessionBillingAsync(
-                    db, invoiceClient, session, walletBalancesDict, usersDict,
-                    walletsToAdd, usersToUpdate, ct);
+                bool billed = await ApplyPartnerSessionBillingAsync(db, invoiceClient, session, ct);
 
                 // On failure (e.g. Management API unreachable) leave IsBilled false so the next
                 // cycle retries rather than silently dropping the charge.
@@ -1427,10 +1401,7 @@ namespace OCPI.Core.Roaming.BackgroundServices
                 }
             }
 
-            // ── Batch save ────────────────────────────────────────────────────────
-            if (walletsToAdd.Any()) db.WalletTransactionLogs.AddRange(walletsToAdd);
-            if (usersToUpdate.Any()) db.Users.UpdateRange(usersToUpdate);
-
+            // ── Batch save (debits are already saved with their session by WalletLedger) ──
             await db.SaveChangesAsync(ct);
 
             _logger.LogInformation(
@@ -1599,20 +1570,17 @@ namespace OCPI.Core.Roaming.BackgroundServices
         /// itself is computed by OCPP.Core.Management (which owns PartnerInvoiceService) — this
         /// service doesn't reference Management, so it calls back into it via
         /// <see cref="IPartnerInvoiceClient"/> rather than duplicating that logic locally.
-        /// Mutates <paramref name="walletBalancesDict"/> so subsequent sessions in the same cycle
-        /// see the updated balance.
+        /// The debit is posted through <see cref="WalletLedger"/> against the user's current balance
+        /// (under the wallet lock) and saved together with <c>IsBilled = true</c>, so the session can
+        /// never be marked billed without its debit, or debited twice.
         /// Returns false (without billing) if the invoice couldn't be obtained — e.g. the
-        /// Management API is unreachable — so the caller can leave the session unhandled and
-        /// retry on the next cycle instead of losing the charge.
+        /// Management API is unreachable — or the wallet write failed, so the caller can leave the
+        /// session unhandled and retry on the next cycle instead of losing the charge.
         /// </summary>
         private async Task<bool> ApplyPartnerSessionBillingAsync(
             OCPPCoreContext db,
             IPartnerInvoiceClient invoiceClient,
             OcpiPartnerSession session,
-            Dictionary<string, string> walletBalancesDict,
-            Dictionary<string, OCPP.Core.Database.EVCDTO.Users> usersDict,
-            List<OCPP.Core.Database.EVCDTO.WalletTransactionLog> walletsToAdd,
-            List<OCPP.Core.Database.EVCDTO.Users> usersToUpdate,
             CancellationToken ct)
         {
             if (session.UserId == null || !session.TotalCost.HasValue || session.TotalCost <= 0)
@@ -1630,19 +1598,6 @@ namespace OCPI.Core.Roaming.BackgroundServices
 
             decimal totalFee = invoice.TotalPayable;
 
-            decimal previousBalance = 0;
-            if (walletBalancesDict.TryGetValue(session.UserId, out var balStr) &&
-                decimal.TryParse(balStr, out var lb))
-                previousBalance = lb;
-
-            decimal newBalance = previousBalance - totalFee;
-
-            if (newBalance < 0)
-                _logger.LogWarning(
-                    "OcpiOrphanSessionService: billing user {UserId} for partner session {SessionId} — " +
-                    "balance went negative. Previous: {Prev:F2}, Fee: {Fee:F2} {Ccy}, New: {New:F2}",
-                    session.UserId, session.SessionId, previousBalance, totalFee, session.Currency, newBalance);
-
             var info1 = session.LimitViolationHandled
                 ? $"OCPI partner session auto-stopped — limit exceeded: {session.SessionId} | Invoice: {invoice.InvoiceNumber}"
                 : $"OCPI partner session completed — {session.SessionId} | Invoice: {invoice.InvoiceNumber}";
@@ -1651,10 +1606,6 @@ namespace OCPI.Core.Roaming.BackgroundServices
 
             var walletTx = new OCPP.Core.Database.EVCDTO.WalletTransactionLog
             {
-                RecId = Guid.NewGuid().ToString(),
-                UserId = session.UserId,
-                PreviousCreditBalance = previousBalance.ToString("F2"),
-                CurrentCreditBalance = newBalance.ToString("F2"),
                 TransactionType = "Debit",
                 // ChargingSessionId is a FK into EVCDTO.ChargingSession (our own-charger session
                 // table) — OCPI partner sessions live in OcpiPartnerSessions instead and have no
@@ -1663,24 +1614,33 @@ namespace OCPI.Core.Roaming.BackgroundServices
                 ChargingSessionId = null,
                 AdditionalInfo1 = info1,
                 AdditionalInfo2 = info2,
-                AdditionalInfo3 = info3,
-                Active = 1,
-                CreatedOn = DateTime.UtcNow,
-                UpdatedOn = DateTime.UtcNow
+                AdditionalInfo3 = info3
             };
 
-            walletsToAdd.Add(walletTx);
-
-            if (usersDict.TryGetValue(session.UserId, out var user))
+            // Saved in the same transaction as the debit
+            bool wasBilled = session.IsBilled;
+            session.IsBilled = true;
+            try
             {
-                user.CreditBalance = newBalance.ToString("F2");
-                user.UpdatedOn = DateTime.UtcNow;
-                if (!usersToUpdate.Contains(user))
-                    usersToUpdate.Add(user);
+                await WalletLedger.PostAsync(db, session.UserId, -totalFee, walletTx, ct);
+            }
+            catch (Exception ex)
+            {
+                session.IsBilled = wasBilled;
+                _logger.LogError(ex,
+                    "OcpiOrphanSessionService: wallet debit failed for partner session {SessionId} — will retry next cycle",
+                    session.SessionId);
+                return false;
             }
 
-            // Update in-memory cache for subsequent sessions in the same cycle
-            walletBalancesDict[session.UserId] = newBalance.ToString("F2");
+            decimal.TryParse(walletTx.PreviousCreditBalance, out var previousBalance);
+            decimal.TryParse(walletTx.CurrentCreditBalance, out var newBalance);
+
+            if (newBalance < 0)
+                _logger.LogWarning(
+                    "OcpiOrphanSessionService: billing user {UserId} for partner session {SessionId} — " +
+                    "balance went negative. Previous: {Prev:F2}, Fee: {Fee:F2} {Ccy}, New: {New:F2}",
+                    session.UserId, session.SessionId, previousBalance, totalFee, session.Currency, newBalance);
 
             _logger.LogInformation(
                 "OcpiOrphanSessionService: debited {Fee:F2} {Ccy} from user {UserId} " +

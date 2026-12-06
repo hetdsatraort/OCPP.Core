@@ -556,6 +556,9 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
+                // Amount confirmed by Razorpay; the request's amount is never credited
+                decimal paidAmount;
+
                 using (var httpClient = new HttpClient())
                 {
                     var verifyPayload = new
@@ -596,28 +599,60 @@ namespace OCPP.Core.Management.Controllers
                             ValidationId = validationId
                         });
                     }
+
+                    // Credit what Razorpay says was paid — never the amount in the client's request, which the
+                    // caller controls (the signature only proves order + payment id, not the amount).
+                    if (!verificationResult.Amount.HasValue || verificationResult.Amount.Value <= 0)
+                    {
+                        await UpdateValidationStatus(paymentValidation, "Failed", "Payment gateway did not confirm the paid amount");
+                        _logger.LogError($"Payment gateway returned no amount for OrderId: {request.OrderId}, PaymentId: {request.PaymentId}");
+                        return BadRequest(new AddCreditsResponseDto
+                        {
+                            Success = false,
+                            Message = "Payment verification failed. Please contact support if amount was deducted.",
+                            ValidationId = validationId
+                        });
+                    }
+
+                    paidAmount = verificationResult.Amount.Value;
+                    if (paidAmount != request.Amount)
+                    {
+                        _logger.LogWarning($"Add-credits amount mismatch for OrderId: {request.OrderId}, UserId: {request.UserId}: requested {request.Amount}, paid {paidAmount}. Crediting the paid amount.");
+                    }
                 }
 
                 // Payment verified successfully, update validation status
                 paymentValidation.Status = "Verified";
+                paymentValidation.Amount = (long)(paidAmount * 100);
                 paymentValidation.VerifiedAt = DateTime.UtcNow;
                 paymentValidation.VerificationMessage = "Payment verified successfully";
                 paymentValidation.UpdatedOn = DateTime.UtcNow;
                 await _dbContext.SaveChangesAsync();
 
-                // Get current wallet balance
-                var lastTransaction = await _dbContext.WalletTransactionLogs
-                    .Where(w => w.UserId == request.UserId)
-                    .OrderByDescending(w => w.CreatedOn)
+                // Credit under the user's wallet lock. The payment webhook can credit this same order at the same
+                // moment (it often arrives while we were verifying), so re-check inside the lock: exactly one wins.
+                await using var dbTransaction = await _dbContext.Database.BeginTransactionAsync();
+                await WalletLedger.LockUserAsync(_dbContext, request.UserId);
+
+                var creditedMeanwhile = await _dbContext.PaymentValidations
+                    .AsNoTracking()
+                    .Where(pv => pv.OrderId == request.OrderId && pv.Status == "Processed")
+                    .Select(pv => new { pv.RecId, pv.WalletTransactionId })
                     .FirstOrDefaultAsync();
-
-                decimal previousBalance = 0;
-                if (lastTransaction != null && decimal.TryParse(lastTransaction.CurrentCreditBalance, out var lastBalance))
+                if (creditedMeanwhile != null)
                 {
-                    previousBalance = lastBalance;
+                    _logger.LogInformation($"Add-credits: OrderId {request.OrderId} was credited meanwhile (validation {creditedMeanwhile.RecId}); not crediting again.");
+                    decimal balanceNow = await WalletLedger.GetBalanceAsync(_dbContext, request.UserId);
+                    return Ok(new AddCreditsResponseDto
+                    {
+                        Success = true,
+                        AlreadyProcessed = true,
+                        Message = "Credits already added for this payment",
+                        NewBalance = balanceNow,
+                        ValidationId = creditedMeanwhile.RecId,
+                        TransactionId = creditedMeanwhile.WalletTransactionId
+                    });
                 }
-
-                decimal newBalance = previousBalance + request.Amount;
 
                 // Create payment history record
                 var paymentHistoryId = Guid.NewGuid().ToString();
@@ -630,7 +665,7 @@ namespace OCPP.Core.Management.Controllers
                     PaymentMethod = "Razorpay",
                     OrderId = request.OrderId,
                     PaymentId = request.PaymentId,
-                    AdditionalInfo1 = $"Amount: {request.Amount}",
+                    AdditionalInfo1 = $"Amount: {paidAmount}",
                     AdditionalInfo2 = $"IP: {ipAddress}",
                     AdditionalInfo3 = $"ValidationId: {validationId}",
                     Active = 1,
@@ -640,40 +675,29 @@ namespace OCPP.Core.Management.Controllers
 
                 _dbContext.PaymentHistories.Add(paymentHistory);
 
-                // Create wallet transaction log
+                // Update payment validation with references (saved together with the credit below)
                 var walletTransactionId = Guid.NewGuid().ToString();
-                var walletLog = new WalletTransactionLog
-                {
-                    RecId = walletTransactionId,
-                    UserId = request.UserId,
-                    PreviousCreditBalance = previousBalance.ToString("F2"),
-                    CurrentCreditBalance = newBalance.ToString("F2"),
-                    TransactionType = "Credit",
-                    PaymentRecId = paymentHistoryId,
-                    AdditionalInfo1 = $"OrderId: {request.OrderId}",
-                    AdditionalInfo2 = $"PaymentId: {request.PaymentId}",
-                    AdditionalInfo3 = $"ValidationId: {validationId}",
-                    Active = 1,
-                    CreatedOn = DateTime.UtcNow,
-                    UpdatedOn = DateTime.UtcNow
-                };
-
-                _dbContext.WalletTransactionLogs.Add(walletLog);
-
-                // Update payment validation with references
                 paymentValidation.Status = "Processed";
                 paymentValidation.ProcessedAt = DateTime.UtcNow;
                 paymentValidation.PaymentHistoryId = paymentHistoryId;
                 paymentValidation.WalletTransactionId = walletTransactionId;
                 paymentValidation.UpdatedOn = DateTime.UtcNow;
 
-                // Update user credit balance
-                user.CreditBalance = newBalance.ToString("F2");
-                user.UpdatedOn = DateTime.UtcNow;
+                // Wallet credit against the current balance (we hold the user's wallet lock), saved with the
+                // payment history and validation in this transaction; also updates Users.CreditBalance
+                var walletLog = await WalletLedger.PostAsync(_dbContext, request.UserId, paidAmount, new WalletTransactionLog
+                {
+                    RecId = walletTransactionId,
+                    TransactionType = "Credit",
+                    PaymentRecId = paymentHistoryId,
+                    AdditionalInfo1 = $"OrderId: {request.OrderId}",
+                    AdditionalInfo2 = $"PaymentId: {request.PaymentId}",
+                    AdditionalInfo3 = $"ValidationId: {validationId}"
+                });
+                await dbTransaction.CommitAsync();
 
-                await _dbContext.SaveChangesAsync();
-
-                _logger.LogInformation($"Credits added successfully - UserId: {request.UserId}, Amount: {request.Amount}, OrderId: {request.OrderId}, NewBalance: {newBalance}");
+                decimal newBalance = decimal.Parse(walletLog.CurrentCreditBalance);
+                _logger.LogInformation($"Credits added successfully - UserId: {request.UserId}, Amount: {paidAmount}, OrderId: {request.OrderId}, NewBalance: {newBalance}");
 
                 return Ok(new AddCreditsResponseDto
                 {
@@ -737,10 +761,12 @@ namespace OCPP.Core.Management.Controllers
                 if (string.IsNullOrEmpty(payload.OrderId) || string.IsNullOrEmpty(payload.UserId))
                     return BadRequest(new { error = "orderId and userId are required" });
 
-                // Idempotency: do not process if already credited
+                // Idempotency: do not process if already credited. "Verified" (the app's add-credits is mid-way) is
+                // not skipped any more: both paths re-check under the user's wallet lock below, so exactly one
+                // credits — and an app request that died after verifying no longer leaves the payment uncredited.
                 var existing = await _dbContext.PaymentValidations
-                    .FirstOrDefaultAsync(pv => pv.OrderId == payload.OrderId &&
-                                               (pv.Status == "Verified" || pv.Status == "Processed"));
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(pv => pv.OrderId == payload.OrderId && pv.Status == "Processed");
                 if (existing != null)
                 {
                     _logger.LogInformation("InternalWebhook: order {OrderId} already processed — skipping", payload.OrderId);
@@ -779,17 +805,19 @@ namespace OCPP.Core.Management.Controllers
                     await _dbContext.SaveChangesAsync();
                 }
 
-                // Get current wallet balance
-                var lastTransaction = await _dbContext.WalletTransactionLogs
-                    .Where(w => w.UserId == payload.UserId)
-                    .OrderByDescending(w => w.CreatedOn)
-                    .FirstOrDefaultAsync();
+                // Credit under the user's wallet lock; re-check inside it, since the app's add-credits call for the
+                // same order can be crediting right now. Exactly one of the two wins.
+                await using var dbTransaction = await _dbContext.Database.BeginTransactionAsync();
+                await WalletLedger.LockUserAsync(_dbContext, payload.UserId);
 
-                decimal previousBalance = 0;
-                if (lastTransaction != null && decimal.TryParse(lastTransaction.CurrentCreditBalance, out var lb))
-                    previousBalance = lb;
-
-                decimal newBalance = previousBalance + payload.Amount;
+                bool creditedMeanwhile = await _dbContext.PaymentValidations
+                    .AsNoTracking()
+                    .AnyAsync(pv => pv.OrderId == payload.OrderId && pv.Status == "Processed");
+                if (creditedMeanwhile)
+                {
+                    _logger.LogInformation("InternalWebhook: order {OrderId} was credited meanwhile — skipping", payload.OrderId);
+                    return Ok(new { status = "already_processed" });
+                }
 
                 // Create payment history record
                 var paymentHistoryId = Guid.NewGuid().ToString();
@@ -811,26 +839,10 @@ namespace OCPP.Core.Management.Controllers
                 };
 
                 var walletTransactionId = Guid.NewGuid().ToString();
-                var walletLog = new WalletTransactionLog
-                {
-                    RecId = walletTransactionId,
-                    UserId = payload.UserId,
-                    PreviousCreditBalance = previousBalance.ToString("F2"),
-                    CurrentCreditBalance = newBalance.ToString("F2"),
-                    TransactionType = "Credit",
-                    PaymentRecId = paymentHistoryId,
-                    AdditionalInfo1 = $"OrderId: {payload.OrderId}",
-                    AdditionalInfo2 = $"PaymentId: {payload.PaymentId} ({InternalWebhookEvents[payload.Event].Description})",
-                    AdditionalInfo3 = $"ValidationId: {validation.RecId}",
-                    Active = 1,
-                    CreatedOn = DateTime.UtcNow,
-                    UpdatedOn = DateTime.UtcNow
-                };
 
                 _dbContext.PaymentHistories.Add(paymentHistory);
-                _dbContext.WalletTransactionLogs.Add(walletLog);
 
-                // Finalise validation
+                // Finalise validation (saved together with the credit below)
                 validation.Status = "Processed";
                 validation.PaymentId = payload.PaymentId;
                 validation.VerifiedAt = DateTime.UtcNow;
@@ -841,11 +853,19 @@ namespace OCPP.Core.Management.Controllers
                 validation.VerificationMessage = $"Processed via {InternalWebhookEvents[payload.Event].Description} ({payload.Event})";
                 validation.UpdatedOn = DateTime.UtcNow;
 
-                // Update user credit balance
-                user.CreditBalance = newBalance.ToString("F2");
-                user.UpdatedOn = DateTime.UtcNow;
+                // Wallet credit against the current balance; also updates Users.CreditBalance
+                var walletLog = await WalletLedger.PostAsync(_dbContext, payload.UserId, payload.Amount, new WalletTransactionLog
+                {
+                    RecId = walletTransactionId,
+                    TransactionType = "Credit",
+                    PaymentRecId = paymentHistoryId,
+                    AdditionalInfo1 = $"OrderId: {payload.OrderId}",
+                    AdditionalInfo2 = $"PaymentId: {payload.PaymentId} ({InternalWebhookEvents[payload.Event].Description})",
+                    AdditionalInfo3 = $"ValidationId: {validation.RecId}"
+                });
+                await dbTransaction.CommitAsync();
 
-                await _dbContext.SaveChangesAsync();
+                decimal newBalance = decimal.Parse(walletLog.CurrentCreditBalance);
 
                 _logger.LogInformation(
                     "Late payment credited via webhook — UserId: {UserId}, OrderId: {OrderId}, Amount: {Amount}, Event: {Event}, NewBalance: {NewBalance}",
