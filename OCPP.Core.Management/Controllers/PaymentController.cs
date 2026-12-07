@@ -8,6 +8,7 @@ using Newtonsoft.Json;
 using OCPP.Core.Database;
 using OCPP.Core.Database.EVCDTO;
 using OCPP.Core.Management.Models.Payment;
+using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -27,15 +28,18 @@ namespace OCPP.Core.Management.Controllers
         private readonly IConfiguration _config;
         private readonly OCPPCoreContext _dbContext;
         private readonly string _paymentGatewayUrl;
+        private readonly INotificationService _notifications;
 
         public PaymentController(
             ILogger<PaymentController> logger,
             IConfiguration config,
-            OCPPCoreContext dbContext)
+            OCPPCoreContext dbContext,
+            INotificationService notifications)
         {
             _logger = logger;
             _config = config;
             _dbContext = dbContext;
+            _notifications = notifications;
             _paymentGatewayUrl = _config.GetValue<string>("PaymentGatewayUrl");
 
             if (string.IsNullOrEmpty(_paymentGatewayUrl))
@@ -699,6 +703,10 @@ namespace OCPP.Core.Management.Controllers
                 decimal newBalance = decimal.Parse(walletLog.CurrentCreditBalance);
                 _logger.LogInformation($"Credits added successfully - UserId: {request.UserId}, Amount: {paidAmount}, OrderId: {request.OrderId}, NewBalance: {newBalance}");
 
+                // Tray item + wallet recharge email (never throws). The webhook path for the same order
+                // can't also notify: only the request that credits the order gets here.
+                await _notifications.NotifyWalletCreditedAsync(request.UserId, walletTransactionId, paidAmount, newBalance, request.PaymentId);
+
                 return Ok(new AddCreditsResponseDto
                 {
                     Success = true,
@@ -870,6 +878,9 @@ namespace OCPP.Core.Management.Controllers
                 _logger.LogInformation(
                     "Late payment credited via webhook — UserId: {UserId}, OrderId: {OrderId}, Amount: {Amount}, Event: {Event}, NewBalance: {NewBalance}",
                     payload.UserId, payload.OrderId, payload.Amount, payload.Event, newBalance);
+
+                // Tray item + wallet recharge email (never throws)
+                await _notifications.NotifyWalletCreditedAsync(payload.UserId, walletTransactionId, payload.Amount, newBalance, payload.PaymentId);
 
                 return Ok(new { status = "ok", newBalance });
             }

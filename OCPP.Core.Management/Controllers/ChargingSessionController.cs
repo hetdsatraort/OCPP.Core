@@ -11,6 +11,7 @@ using OCPP.Core.Management.Models.Auth;
 using OCPP.Core.Management.Models.ChargingHub;
 using OCPP.Core.Management.Models.ChargingSession;
 using OCPP.Core.Management.Services;
+using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -31,6 +32,7 @@ namespace OCPP.Core.Management.Controllers
         private readonly ILogger<ChargingSessionController> _logger;
         private readonly IConfiguration _config;
         private readonly IGunStatusSyncService _gunStatusSyncService;
+        private readonly INotificationService _notifications;
         private static readonly SemaphoreSlim _sessionLimitCheckLock = new SemaphoreSlim(1, 1);
 
         // Operations still running, so a retry / reload / second tab can't run the same one twice:
@@ -57,12 +59,14 @@ namespace OCPP.Core.Management.Controllers
             OCPPCoreContext dbContext,
             ILogger<ChargingSessionController> logger,
             IConfiguration config,
-            IGunStatusSyncService gunStatusSyncService)
+            IGunStatusSyncService gunStatusSyncService,
+            INotificationService notifications)
         {
             _dbContext = dbContext;
             _logger = logger;
             _config = config;
             _gunStatusSyncService = gunStatusSyncService;
+            _notifications = notifications;
         }
 
         /// <summary>
@@ -920,6 +924,9 @@ namespace OCPP.Core.Management.Controllers
                 }
 
                 _logger.LogInformation($"Charging session ended: {session.RecId} (Txn: {session.TransactionId}). Energy: {energyTransmitted:F3}kWh, Fee: ₹{totalFee:F2}, Balance: ₹{newBalance:F2}");
+
+                // Session closed and billed: tray item + session summary email (never throws)
+                await _notifications.NotifySessionCompletedAsync(session.RecId);
 
                 // Calculate SoC gain for response
                 if (session.SoCStart.HasValue && session.SoCEnd.HasValue)
@@ -2239,6 +2246,9 @@ namespace OCPP.Core.Management.Controllers
 
                                 autoStoppedSessions.Add(session.RecId);
 
+                                // Closed and billed above: tray item + session summary email (never throws)
+                                await _notifications.NotifySessionCompletedAsync(session.RecId);
+
                                 _logger.LogInformation("Auto-stopped session {SessionId} due to limit violations", session.RecId);
                             }
                             else
@@ -2468,6 +2478,9 @@ namespace OCPP.Core.Management.Controllers
                             orphanSessionsClosed.Add(session.RecId);
                             _logger.LogInformation("Auto-closed orphan session {SessionId} (OCPP transaction {TransactionId} stopped at {StopTime})",
                                 session.RecId, session.TransactionId, transaction.StopTime);
+
+                            // Closed and billed above (charger ended it): tray item + session summary email (never throws)
+                            await _notifications.NotifySessionCompletedAsync(session.RecId);
                         }
                         catch (Exception ex)
                         {
@@ -2592,6 +2605,9 @@ namespace OCPP.Core.Management.Controllers
                                 });
 
                             zeroEnergySessionsClosed.Add(session.RecId);
+
+                            // "No energy delivered, you weren't charged" tray item; no email (never throws)
+                            await _notifications.NotifySessionCompletedAsync(session.RecId);
                             _logger.LogInformation("Auto-closed zero-energy session {SessionId} (OCPP Txn: {TransactionId})",
                                 session.RecId, session.TransactionId?.ToString() ?? "none");
                         }

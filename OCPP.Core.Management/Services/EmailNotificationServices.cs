@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Identity.Data;
+using Microsoft.AspNetCore.Identity.Data;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using OCPP.Core.Database;
@@ -58,6 +58,8 @@ namespace OCPP.Core.Management.Services
             //await _emailTemplateSevices.CallEmailServiceTemplate(user.EMailID, mailsubject, emailcontant);
 
 
+            emailcontant = ApplyCta(emailcontant, request.CtaUrl, "/admin/user/dashboard");
+
             await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
         }
 
@@ -104,6 +106,8 @@ namespace OCPP.Core.Management.Services
             emailcontant = emailcontant.Replace("{{Amount}}", request.Amount.ToString("0.00"));
             emailcontant = emailcontant.Replace("{{Balance}}", request.Balance.ToString("0.00"));
 
+            emailcontant = ApplyCta(emailcontant, request.CtaUrl, "/admin/user/charging-sessions");
+
             await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
         }
 
@@ -118,6 +122,8 @@ namespace OCPP.Core.Management.Services
             emailcontant = emailcontant.Replace("{{Amount}}", request.Amount.ToString("0.00"));
             emailcontant = emailcontant.Replace("{{TransactionID}}", System.Net.WebUtility.HtmlEncode(request.TransactionID));
             emailcontant = emailcontant.Replace("{{Balance}}", request.Balance.ToString("0.00"));
+
+            emailcontant = ApplyCta(emailcontant, request.CtaUrl, "/admin/user/wallet");
 
             await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
         }
@@ -148,6 +154,8 @@ namespace OCPP.Core.Management.Services
             emailcontant = emailcontant.Replace("{{CustomerName}}", System.Net.WebUtility.HtmlEncode(request.CustomerName));
             emailcontant = emailcontant.Replace("{{TicketID}}", System.Net.WebUtility.HtmlEncode(request.TicketID));
 
+            emailcontant = ApplyCta(emailcontant, request.CtaUrl, "/admin/user/report-issue");
+
             await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
         }
 
@@ -174,8 +182,23 @@ namespace OCPP.Core.Management.Services
             emailcontant = emailcontant.Replace("{{TicketID}}", System.Net.WebUtility.HtmlEncode(request.TicketID));
             emailcontant = emailcontant.Replace("{{AdminRemark}}", System.Net.WebUtility.HtmlEncode(request.AdminRemark));
 
+            emailcontant = ApplyCta(emailcontant, request.CtaUrl, "/admin/user/report-issue");
+
             await _emailTemplateServices.SendEmailAsync(request.ToEmail, mailsubject, emailcontant);
 
+        }
+
+
+        /// <summary>
+        /// Fills the {{CtaUrl}} button link: the caller's link, or the app page given as the default
+        /// (Notifications:AppBaseUrl + path) for calls that don't pass one (e.g. the admin test endpoints).
+        /// </summary>
+        private string ApplyCta(string html, string ctaUrl, string defaultPath)
+        {
+            var url = string.IsNullOrWhiteSpace(ctaUrl)
+                ? Notifications.NotificationLinks.AppUrl(_configuration, defaultPath)
+                : ctaUrl;
+            return html.Replace("{{CtaUrl}}", System.Net.WebUtility.HtmlEncode(url));
         }
 
 

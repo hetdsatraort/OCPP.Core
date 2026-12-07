@@ -9,6 +9,7 @@ using OCPP.Core.Database;
 using OCPP.Core.Database.EVCDTO;
 using OCPP.Core.Management.Models.Auth;
 using OCPP.Core.Management.Services;
+using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -32,19 +33,22 @@ namespace OCPP.Core.Management.Controllers
         private readonly ILogger<UserController> _logger;
         private readonly IConfiguration _configuration;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly INotificationService _notifications;
 
         public UserController(
             OCPPCoreContext dbContext,
             IJwtService jwtService,
             ILogger<UserController> logger,
             IConfiguration configuration,
-            IHttpClientFactory httpClientFactory)
+            IHttpClientFactory httpClientFactory,
+            INotificationService notifications)
         {
             _dbContext = dbContext;
             _jwtService = jwtService;
             _logger = logger;
             _configuration = configuration;
             _httpClientFactory = httpClientFactory;
+            _notifications = notifications;
         }
 
         /// <summary>
@@ -105,6 +109,9 @@ namespace OCPP.Core.Management.Controllers
                 await _dbContext.SaveChangesAsync();
 
                 _logger.LogInformation($"New user registered: {user.EMailID}");
+
+                // Welcome tray item + welcome email (never throws)
+                await _notifications.NotifySignupAsync(user.RecId);
 
                 return Ok(new AuthResponseDto
                 {
@@ -660,6 +667,13 @@ namespace OCPP.Core.Management.Controllers
                 decimal newBalance = decimal.Parse(walletLog.CurrentCreditBalance);
 
                 _logger.LogInformation($"Wallet credits added for user: {request.UserId}, Amount: {request.Amount}");
+
+                if (!isDebit && request.Amount > 0)
+                {
+                    // Credit added by an admin: tray item + wallet email (never throws)
+                    await _notifications.NotifyWalletCreditedAsync(request.UserId, walletLog.RecId, request.Amount, newBalance,
+                        request.PaymentRecId, addedBySupport: true);
+                }
 
                 return Ok(new WalletResponseDto
                 {

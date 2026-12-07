@@ -171,6 +171,12 @@ namespace OCPP.Core.Management
             // Bulk customer email/SMS: queued and sent in the background, one job per type at a time
             services.AddSingleton<BulkNotificationQueue>();
             services.AddHostedService<BulkNotificationBackgroundService>();
+
+            // In-app notification tray + transactional emails (welcome, wallet top-up, session receipt,
+            // support tickets). Recorded after each action is saved; emails go out in the background.
+            services.AddSingleton<Services.Notifications.NotificationSignal>();
+            services.AddScoped<Services.Notifications.INotificationService, Services.Notifications.NotificationService>();
+            services.AddHostedService<Services.Notifications.NotificationEmailDispatcher>();
             services.AddDistributedMemoryCache();
             
             // Add HttpClient for background services

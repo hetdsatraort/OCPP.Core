@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using OCPP.Core.Database;
 using OCPP.Core.Database.EVCDTO;
 using OCPP.Core.Management.Models.ServiceTicket;
+using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Linq;
 using System.Security.Claims;
@@ -19,11 +20,14 @@ namespace OCPP.Core.Management.Controllers
     {
         private readonly OCPPCoreContext _dbContext;
         private readonly ILogger<ServiceTicketController> _logger;
+        private readonly INotificationService _notifications;
 
-        public ServiceTicketController(OCPPCoreContext dbContext, ILogger<ServiceTicketController> logger)
+        public ServiceTicketController(OCPPCoreContext dbContext, ILogger<ServiceTicketController> logger,
+            INotificationService notifications)
         {
             _dbContext = dbContext;
             _logger = logger;
+            _notifications = notifications;
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -67,6 +71,9 @@ namespace OCPP.Core.Management.Controllers
 
                 _dbContext.ServiceTickets.Add(ticket);
                 await _dbContext.SaveChangesAsync();
+
+                // Customer: tray item + "we've received your ticket" email. Admins: support-desk alert. Never throws.
+                await _notifications.NotifyTicketCreatedAsync(ticket.RecId);
 
                 var user = await _dbContext.Users.FindAsync(userId);
                 return Ok(new ServiceTicketResponse
@@ -274,6 +281,7 @@ namespace OCPP.Core.Management.Controllers
                 if (!validStatuses.Contains(request.Status))
                     return BadRequest(new ServiceTicketResponse { Success = false, Message = "Invalid status value." });
 
+                var previousStatus = ticket.Status;
                 ticket.Status = request.Status;
                 if (!string.IsNullOrEmpty(request.AdminNotes))
                     ticket.AdminNotes = request.AdminNotes;
@@ -284,6 +292,12 @@ namespace OCPP.Core.Management.Controllers
 
                 ticket.UpdatedOn = DateTime.UtcNow;
                 await _dbContext.SaveChangesAsync();
+
+                // Status changed: tray item to the customer, plus the "resolved" email when resolved. Never throws.
+                if (!string.Equals(previousStatus, ticket.Status, StringComparison.OrdinalIgnoreCase))
+                {
+                    await _notifications.NotifyTicketStatusChangedAsync(ticket.RecId, previousStatus);
+                }
 
                 var user = await _dbContext.Users.FindAsync(ticket.UserId);
                 Users adminUser = null;

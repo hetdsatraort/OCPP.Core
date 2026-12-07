@@ -60,6 +60,7 @@ namespace OCPP.Core.Database
         public virtual DbSet<EVCDTO.PaymentValidation> PaymentValidations { get; set; }
         public virtual DbSet<EVCDTO.ServiceTicket> ServiceTickets { get; set; }
         public virtual DbSet<EVCDTO.SessionInvoice> SessionInvoices { get; set; }
+        public virtual DbSet<EVCDTO.UserNotification> UserNotifications { get; set; }
 
         // OCPI Tables
         public virtual DbSet<OCPIDTO.OcpiPartnerCredential> OcpiPartnerCredentials { get; set; }
@@ -1088,6 +1089,38 @@ namespace OCPP.Core.Database
                 entity.Property(e => e.AssignedToAdminId).HasMaxLength(50);
                 entity.Property(e => e.AdminNotes).HasMaxLength(2000);
                 entity.Property(e => e.ResolutionNotes).HasMaxLength(2000);
+                entity.Property(e => e.Active).HasDefaultValue(1);
+            });
+
+            modelBuilder.Entity<EVCDTO.UserNotification>(entity =>
+            {
+                entity.HasKey(e => e.RecId);
+                entity.ToTable("UserNotification");
+
+                // Tray: a user's active notifications, newest first / unread count
+                entity.HasIndex(e => new { e.UserId, e.Active, e.IsRead, e.CreatedOn }, "IX_UserNotification_User_Tray");
+                // Email dispatcher: pending emails
+                entity.HasIndex(e => new { e.EmailStatus, e.CreatedOn }, "IX_UserNotification_EmailStatus");
+                // One notification per event and recipient
+                entity.HasIndex(e => e.DedupeKey, "IX_UserNotification_DedupeKey")
+                    .IsUnique()
+                    .HasFilter("[DedupeKey] IS NOT NULL");
+
+                entity.Property(e => e.RecId).HasMaxLength(50).IsRequired();
+                entity.Property(e => e.UserId).HasMaxLength(50).IsRequired();
+                entity.Property(e => e.Type).HasMaxLength(50).IsRequired();
+                entity.Property(e => e.Category).HasMaxLength(30).IsRequired();
+                entity.Property(e => e.Severity).HasMaxLength(20).HasDefaultValue("info").IsRequired();
+                entity.Property(e => e.Title).HasMaxLength(200).IsRequired();
+                entity.Property(e => e.Message).HasMaxLength(1000);
+                entity.Property(e => e.Icon).HasMaxLength(50);
+                entity.Property(e => e.ActionsJson).HasMaxLength(2000);
+                entity.Property(e => e.ReferenceType).HasMaxLength(30);
+                entity.Property(e => e.ReferenceId).HasMaxLength(100);
+                entity.Property(e => e.DedupeKey).HasMaxLength(200);
+                entity.Property(e => e.EmailStatus).HasMaxLength(20).HasDefaultValue("None").IsRequired();
+                entity.Property(e => e.EmailTemplate).HasMaxLength(50);
+                entity.Property(e => e.EmailLastError).HasMaxLength(500);
                 entity.Property(e => e.Active).HasDefaultValue(1);
             });
 

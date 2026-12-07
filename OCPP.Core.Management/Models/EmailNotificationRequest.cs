@@ -1,4 +1,4 @@
-﻿namespace OCPP.Core.Management.Models
+namespace OCPP.Core.Management.Models
 {
     public class EmailNotificationRequest
     {
@@ -12,6 +12,8 @@
         public string ToEmail { get; set; } = string.Empty;
           public string CustomerName { get; set; } = string.Empty;
 
+        /// <summary>Optional link for the email's button; a default app link is used when empty.</summary>
+        public string CtaUrl { get; set; } = string.Empty;
     }
 
 
@@ -42,6 +44,8 @@
         public string Duration { get; set; } = string.Empty;
         public decimal Amount { get; set; }
         public decimal Balance { get; set; }
+        /// <summary>Optional link for the email's button; a default app link is used when empty.</summary>
+        public string CtaUrl { get; set; } = string.Empty;
     }
 
     public class WalletRechargeEmailNotificationRequest
@@ -51,6 +55,8 @@
         public decimal Amount { get; set; }
         public string TransactionID { get; set; } = string.Empty;
         public decimal Balance { get; set; }
+        /// <summary>Optional link for the email's button; a default app link is used when empty.</summary>
+        public string CtaUrl { get; set; } = string.Empty;
     }
 
 
@@ -70,6 +76,8 @@
         public string ToEmail { get; set; } = string.Empty;
         public string CustomerName { get; set; } = string.Empty;
         public string TicketID { get; set; } = string.Empty;
+        /// <summary>Optional link for the email's button; a default app link is used when empty.</summary>
+        public string CtaUrl { get; set; } = string.Empty;
     }
 
 
@@ -87,6 +95,8 @@
         public string CustomerName { get; set; } = string.Empty;
         public string TicketID { get; set; } = string.Empty;
         public string AdminRemark { get; set; } = string.Empty;
+        /// <summary>Optional link for the email's button; a default app link is used when empty.</summary>
+        public string CtaUrl { get; set; } = string.Empty;
     }
 
     public class EmailResponse
