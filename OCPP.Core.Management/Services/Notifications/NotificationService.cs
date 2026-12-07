@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -499,7 +500,6 @@ namespace OCPP.Core.Management.Services.Notifications
             if (emailTemplate != null && emailPayload != null)
             {
                 notification.EmailTemplate = emailTemplate;
-                notification.EmailPayloadJson = JsonSerializer.Serialize(emailPayload, emailPayload.GetType(), Json);
 
                 if (!_configuration.GetValue("Notifications:EmailEnabled", true))
                 {
@@ -514,10 +514,27 @@ namespace OCPP.Core.Management.Services.Notifications
                 else
                 {
                     notification.EmailStatus = NotificationEmailStatus.Pending;
+                    notification.EmailPayloadJson = SerializeEmailPayload(emailPayload);
                 }
             }
 
             return notification;
+        }
+
+        /// <summary>
+        /// The email's snapshot values (amounts, balance, session totals as they were at the event), kept
+        /// only while the email is queued: the dispatcher clears it once the row is Sent/Skipped/Failed.
+        /// The address is left out: the dispatcher always sends to the account's current email, so
+        /// storing it would only keep a copy of it on every row.
+        /// </summary>
+        private static string SerializeEmailPayload(object emailPayload)
+        {
+            var node = JsonSerializer.SerializeToNode(emailPayload, emailPayload.GetType(), Json);
+            if (node is JsonObject obj)
+            {
+                obj.Remove("toEmail");
+            }
+            return node?.ToJsonString(Json) ?? "{}";
         }
 
         private async Task SaveAsync(params UserNotification[] items)

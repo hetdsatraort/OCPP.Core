@@ -117,6 +117,7 @@ namespace OCPP.Core.Management.Services.Notifications
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(n => n.EmailStatus, NotificationEmailStatus.Failed)
                     .SetProperty(n => n.EmailLastError, "Interrupted while sending; not retried to avoid a duplicate email.")
+                    .SetProperty(n => n.EmailPayloadJson, (string)null)
                     .SetProperty(n => n.UpdatedOn, now), ct);
 
             // Old news (e.g. queued while email was down for a day): don't send a stale receipt
@@ -125,6 +126,7 @@ namespace OCPP.Core.Management.Services.Notifications
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(n => n.EmailStatus, NotificationEmailStatus.Skipped)
                     .SetProperty(n => n.EmailLastError, "Not sent: older than Notifications:EmailMaxAgeHours.")
+                    .SetProperty(n => n.EmailPayloadJson, (string)null)
                     .SetProperty(n => n.UpdatedOn, now), ct);
 
             var dueIds = await db.UserNotifications.AsNoTracking()
@@ -251,25 +253,30 @@ namespace OCPP.Core.Management.Services.Notifications
             }
         }
 
+        /// <summary>
+        /// Records the outcome. Back to Pending (a retry) keeps the payload; any final status
+        /// (Sent / Skipped / Failed) drops it, since nothing reads it again.
+        /// </summary>
         private static Task SetResultAsync(OCPPCoreContext db, string id, string status, string error, CancellationToken ct, bool sent = false)
         {
             var now = DateTime.UtcNow;
             var trimmedError = error == null ? null : (error.Length > 500 ? error.Substring(0, 500) : error);
             var row = db.UserNotifications.Where(n => n.RecId == id);
 
-            if (sent)
+            if (status == NotificationEmailStatus.Pending)
             {
-                DateTime? sentOn = now;
                 return row.ExecuteUpdateAsync(s => s
                     .SetProperty(n => n.EmailStatus, status)
                     .SetProperty(n => n.EmailLastError, trimmedError)
-                    .SetProperty(n => n.EmailSentOn, sentOn)
                     .SetProperty(n => n.UpdatedOn, now), ct);
             }
 
+            DateTime? sentOn = sent ? now : null;
             return row.ExecuteUpdateAsync(s => s
                 .SetProperty(n => n.EmailStatus, status)
                 .SetProperty(n => n.EmailLastError, trimmedError)
+                .SetProperty(n => n.EmailSentOn, sentOn)
+                .SetProperty(n => n.EmailPayloadJson, (string)null)
                 .SetProperty(n => n.UpdatedOn, now), ct);
         }
     }
