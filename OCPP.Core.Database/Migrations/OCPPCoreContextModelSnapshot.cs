@@ -1287,6 +1287,10 @@ namespace OCPP.Core.Database.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
 
+                    b.Property<string>("EmailTo")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
                     b.Property<string>("Icon")
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
@@ -1340,11 +1344,37 @@ namespace OCPP.Core.Database.Migrations
                         .IsUnique()
                         .HasFilter("[DedupeKey] IS NOT NULL");
 
+                    b.HasIndex(new[] { "CreatedOn", "RecId" }, "IX_UserNotification_EmailLog")
+                        .HasFilter("[EmailTemplate] IS NOT NULL");
+
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex(new[] { "CreatedOn", "RecId" }, "IX_UserNotification_EmailLog"), new[] { "EmailStatus", "EmailTemplate", "UserId" });
+
                     b.HasIndex(new[] { "EmailStatus", "CreatedOn" }, "IX_UserNotification_EmailStatus");
 
                     b.HasIndex(new[] { "UserId", "Active", "IsRead", "CreatedOn" }, "IX_UserNotification_User_Tray");
 
                     b.ToTable("UserNotification", (string)null);
+                });
+
+            modelBuilder.Entity("OCPP.Core.Database.EVCDTO.UserEmailPreference", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
+
+                    b.Property<string>("Category")
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime>("UpdatedOn")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("UserId", "Category");
+
+                    b.ToTable("UserEmailPreference", (string)null);
                 });
 
             modelBuilder.Entity("OCPP.Core.Database.EVCDTO.UserVehicle", b =>

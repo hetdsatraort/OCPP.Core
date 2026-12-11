@@ -23,7 +23,9 @@ namespace OCPP.Core.Management.Services.Notifications
     /// - Each row is claimed with a conditional update (Pending → Sending), so several API instances
     ///   never send the same email twice.
     /// - Checked again at send time: a recipient who deleted their account (Active = 0) or has no valid
-    ///   address is skipped, and the current address on the account is used.
+    ///   address is skipped, and the current address on the account is used (and recorded in EmailTo).
+    /// - A customer who has switched that kind of email off since it was queued is skipped
+    ///   (UserEmailPreference; see EmailPreferenceCategories).
     /// - Paced (EmailDelayMs, default 2.1 s ≈ 28/min) to stay under Office 365's 30 messages/minute, and
     ///   paused while a bulk email job is running, which uses the same mailbox.
     /// - A failed send is retried (MaxAttempts, default 3) a few minutes later. A row left in Sending
@@ -173,12 +175,22 @@ namespace OCPP.Core.Management.Services.Notifications
                     continue;
                 }
 
+                // Switched off since it was queued (a backlog can be hours old): respect the latest choice
+                var preference = EmailPreferenceCategories.ForTemplate(notification.EmailTemplate);
+                if (preference != null && await db.UserEmailPreferences.AsNoTracking()
+                        .AnyAsync(p => p.UserId == notification.UserId && p.Category == preference && !p.Enabled, ct))
+                {
+                    await SetResultAsync(db, id, NotificationEmailStatus.Skipped, EmailPreferenceCategories.OptedOutReason, ct);
+                    continue;
+                }
+
+                var toEmail = user.EMailID.Trim();
                 await PaceAsync(interval, ct);
 
                 try
                 {
-                    await SendAsync(emailService, notification, user.EMailID.Trim());
-                    await SetResultAsync(db, id, NotificationEmailStatus.Sent, null, ct, sent: true);
+                    await SendAsync(emailService, notification, toEmail);
+                    await SetResultAsync(db, id, NotificationEmailStatus.Sent, null, ct, sent: true, to: toEmail);
                     _logger.LogInformation("Notification email {Template} sent for notification {Id} (user {UserId})",
                         notification.EmailTemplate, id, notification.UserId);
                 }
@@ -188,7 +200,7 @@ namespace OCPP.Core.Management.Services.Notifications
                 }
                 catch (NotSupportedException ex)
                 {
-                    await SetResultAsync(db, id, NotificationEmailStatus.Failed, ex.Message, ct);
+                    await SetResultAsync(db, id, NotificationEmailStatus.Failed, ex.Message, ct, to: toEmail);
                 }
                 catch (Exception ex)
                 {
@@ -198,7 +210,7 @@ namespace OCPP.Core.Management.Services.Notifications
                         notification.EmailTemplate, id, attempts, maxAttempts);
                     await SetResultAsync(db, id,
                         giveUp ? NotificationEmailStatus.Failed : NotificationEmailStatus.Pending,
-                        ex.Message, ct);
+                        ex.Message, ct, to: toEmail);
                 }
             }
         }
@@ -256,11 +268,14 @@ namespace OCPP.Core.Management.Services.Notifications
         /// <summary>
         /// Records the outcome. Back to Pending (a retry) keeps the payload; any final status
         /// (Sent / Skipped / Failed) drops it, since nothing reads it again.
+        /// <paramref name="to"/> is the address used, kept for the admin email log (left as is when null).
         /// </summary>
-        private static Task SetResultAsync(OCPPCoreContext db, string id, string status, string error, CancellationToken ct, bool sent = false)
+        private static Task SetResultAsync(OCPPCoreContext db, string id, string status, string error, CancellationToken ct,
+            bool sent = false, string to = null)
         {
             var now = DateTime.UtcNow;
             var trimmedError = error == null ? null : (error.Length > 500 ? error.Substring(0, 500) : error);
+            var emailTo = to == null ? null : (to.Length > 256 ? to.Substring(0, 256) : to);
             var row = db.UserNotifications.Where(n => n.RecId == id);
 
             if (status == NotificationEmailStatus.Pending)
@@ -268,6 +283,7 @@ namespace OCPP.Core.Management.Services.Notifications
                 return row.ExecuteUpdateAsync(s => s
                     .SetProperty(n => n.EmailStatus, status)
                     .SetProperty(n => n.EmailLastError, trimmedError)
+                    .SetProperty(n => n.EmailTo, n => emailTo ?? n.EmailTo)
                     .SetProperty(n => n.UpdatedOn, now), ct);
             }
 
@@ -276,6 +292,7 @@ namespace OCPP.Core.Management.Services.Notifications
                 .SetProperty(n => n.EmailStatus, status)
                 .SetProperty(n => n.EmailLastError, trimmedError)
                 .SetProperty(n => n.EmailSentOn, sentOn)
+                .SetProperty(n => n.EmailTo, n => emailTo ?? n.EmailTo)
                 .SetProperty(n => n.EmailPayloadJson, (string)null)
                 .SetProperty(n => n.UpdatedOn, now), ct);
         }

@@ -198,7 +198,18 @@ namespace OCPP.Core.Management.Services
             var url = string.IsNullOrWhiteSpace(ctaUrl)
                 ? Notifications.NotificationLinks.AppUrl(_configuration, defaultPath)
                 : ctaUrl;
-            return html.Replace("{{CtaUrl}}", System.Net.WebUtility.HtmlEncode(url));
+            return ApplyPreferencesLink(html.Replace("{{CtaUrl}}", System.Net.WebUtility.HtmlEncode(url)));
+        }
+
+        /// <summary>
+        /// Fills the footer's "Manage email preferences" link ({{PreferencesUrl}}): the notifications
+        /// page in the app, opened on the email settings.
+        /// </summary>
+        private string ApplyPreferencesLink(string html)
+        {
+            var url = Notifications.NotificationLinks.AppUrl(_configuration, "/admin/user/notifications",
+                new System.Collections.Generic.Dictionary<string, string> { ["prefs"] = "email" });
+            return html.Replace("{{PreferencesUrl}}", System.Net.WebUtility.HtmlEncode(url));
         }
 
 
@@ -224,6 +235,7 @@ namespace OCPP.Core.Management.Services
             //emailcontant = emailcontant.Replace("{{SupportNumber}}", System.Net.WebUtility.HtmlEncode(request.SupportNumber));
             emailcontant = emailcontant.Replace("{{StartDate}}", System.Net.WebUtility.HtmlEncode(request.StartDate));
             emailcontant = emailcontant.Replace("{{EndDate}}", System.Net.WebUtility.HtmlEncode(request.EndDate));
+            emailcontant = ApplyPreferencesLink(emailcontant);
 
             return (mailsubject, emailcontant);
         }

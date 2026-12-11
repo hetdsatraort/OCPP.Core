@@ -63,6 +63,12 @@ namespace OCPP.Core.Database.EVCDTO
 
         public DateTime? EmailSentOn { get; set; }
 
+        /// <summary>
+        /// The address the email was actually sent (or attempted) to, recorded by the dispatcher at
+        /// send time, for the admin email log. The account's address can change later.
+        /// </summary>
+        public string EmailTo { get; set; }
+
         /// <summary>0 = dismissed by the user</summary>
         public int Active { get; set; }
 

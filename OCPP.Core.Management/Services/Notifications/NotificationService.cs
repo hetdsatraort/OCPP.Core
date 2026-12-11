@@ -560,6 +560,8 @@ namespace OCPP.Core.Management.Services.Notifications
                 }
             }
 
+            await ApplyEmailPreferencesAsync(list);
+
             try
             {
                 _db.UserNotifications.AddRange(list);
@@ -580,6 +582,40 @@ namespace OCPP.Core.Management.Services.Notifications
             if (list.Any(i => i.EmailStatus == NotificationEmailStatus.Pending))
             {
                 _signal.Wake();
+            }
+        }
+
+        /// <summary>
+        /// A customer who switched this kind of email off still gets the tray item, but the email is
+        /// recorded as Skipped (so the admin log shows why) and never queued. One query for the whole
+        /// batch, a primary-key seek per (user, category).
+        /// </summary>
+        private async Task ApplyEmailPreferencesAsync(List<UserNotification> items)
+        {
+            var queued = items
+                .Where(i => i.EmailStatus == NotificationEmailStatus.Pending)
+                .Select(i => (Item: i, Category: EmailPreferenceCategories.ForTemplate(i.EmailTemplate)))
+                .Where(x => x.Category != null)
+                .ToList();
+            if (queued.Count == 0) return;
+
+            var userIds = queued.Select(x => x.Item.UserId).Distinct().ToList();
+            var categories = queued.Select(x => x.Category).Distinct().ToList();
+            var optedOut = await _db.UserEmailPreferences.AsNoTracking()
+                .Where(p => userIds.Contains(p.UserId) && categories.Contains(p.Category) && !p.Enabled)
+                .Select(p => new { p.UserId, p.Category })
+                .ToListAsync();
+            if (optedOut.Count == 0) return;
+
+            var off = optedOut.Select(p => (p.UserId, p.Category)).ToHashSet();
+            foreach (var (item, category) in queued)
+            {
+                if (off.Contains((item.UserId, category)))
+                {
+                    item.EmailStatus = NotificationEmailStatus.Skipped;
+                    item.EmailLastError = EmailPreferenceCategories.OptedOutReason;
+                    item.EmailPayloadJson = null;
+                }
             }
         }
 

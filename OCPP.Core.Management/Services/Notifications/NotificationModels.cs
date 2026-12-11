@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace OCPP.Core.Management.Services.Notifications
 {
@@ -59,6 +60,124 @@ namespace OCPP.Core.Management.Services.Notifications
         public const string ChargingSessionSummary = "ChargingSessionSummary";
         public const string IssueTicketCreated = "IssueTicketCreated";
         public const string IssueResolved = "IssueResolved";
+
+        public static readonly string[] All =
+        {
+            SignUp, WalletRecharge, ChargingSessionSummary, IssueTicketCreated, IssueResolved
+        };
+
+        /// <summary>Human name for the admin email log</summary>
+        public static string Label(string template) => template switch
+        {
+            SignUp => "Welcome",
+            WalletRecharge => "Wallet top-up receipt",
+            ChargingSessionSummary => "Charging session receipt",
+            IssueTicketCreated => "Support ticket received",
+            IssueResolved => "Support ticket resolved",
+            _ => template
+        };
+    }
+
+    /// <summary>
+    /// The kinds of email a customer can switch off (UserEmailPreference.Category). Only the email is
+    /// affected: the tray notification is still recorded. Account emails (welcome, password reset,
+    /// login alerts) are shown as locked and always go out.
+    /// No stored row = on, so only customers who change something take any space.
+    /// </summary>
+    public static class EmailPreferenceCategories
+    {
+        public const string ChargingReceipts = "ChargingReceipts";
+        public const string WalletReceipts = "WalletReceipts";
+        public const string SupportUpdates = "SupportUpdates";
+        /// <summary>Bulk service announcements (maintenance, upgrades) sent by admins</summary>
+        public const string ServiceUpdates = "ServiceUpdates";
+        /// <summary>Locked: always sent</summary>
+        public const string Account = "Account";
+
+        /// <summary>EmailLastError for an email not sent because the customer switched it off</summary>
+        public const string OptedOutReason = "Not sent: the customer has turned these emails off.";
+
+        public sealed class Definition
+        {
+            public string Key { get; init; }
+            public string Label { get; init; }
+            public string Description { get; init; }
+            public string Icon { get; init; }
+            public bool Locked { get; init; }
+        }
+
+        /// <summary>In the order the settings screen shows them</summary>
+        public static readonly IReadOnlyList<Definition> All = new[]
+        {
+            new Definition
+            {
+                Key = ChargingReceipts, Label = "Charging receipts", Icon = "ev_station",
+                Description = "A summary of energy, time and cost after each charging session."
+            },
+            new Definition
+            {
+                Key = WalletReceipts, Label = "Wallet top-ups", Icon = "account_balance_wallet",
+                Description = "A receipt whenever money is added to your wallet."
+            },
+            new Definition
+            {
+                Key = SupportUpdates, Label = "Support tickets", Icon = "support_agent",
+                Description = "When we receive your ticket and when it's resolved."
+            },
+            new Definition
+            {
+                Key = ServiceUpdates, Label = "Service announcements", Icon = "campaign",
+                Description = "Planned maintenance and upgrades that may affect charging."
+            },
+            new Definition
+            {
+                Key = Account, Label = "Account & security", Icon = "lock", Locked = true,
+                Description = "Welcome, password reset and sign-in alerts. These are always sent."
+            },
+        };
+
+        public static Definition Find(string key) =>
+            All.FirstOrDefault(d => string.Equals(d.Key, key, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Which setting governs a transactional email; null = always sent.</summary>
+        public static string ForTemplate(string template) => template switch
+        {
+            NotificationEmailTemplates.ChargingSessionSummary => ChargingReceipts,
+            NotificationEmailTemplates.WalletRecharge => WalletReceipts,
+            NotificationEmailTemplates.IssueTicketCreated => SupportUpdates,
+            NotificationEmailTemplates.IssueResolved => SupportUpdates,
+            _ => null
+        };
+    }
+
+    // ── Email preferences (the signed-in customer's own) ────────────────────────
+
+    public class EmailPreferenceDto
+    {
+        public string Key { get; set; }
+        public string Label { get; set; }
+        public string Description { get; set; }
+        public string Icon { get; set; }
+        public bool Enabled { get; set; }
+        /// <summary>Always on; can't be changed</summary>
+        public bool Locked { get; set; }
+    }
+
+    public class EmailPreferencesResponse
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = string.Empty;
+        /// <summary>Where emails go: the account's current address</summary>
+        public string Email { get; set; }
+        /// <summary>False when the account has no usable address (nothing is emailed at all)</summary>
+        public bool HasValidEmail { get; set; }
+        public List<EmailPreferenceDto> Preferences { get; set; } = new List<EmailPreferenceDto>();
+    }
+
+    public class UpdateEmailPreferencesRequest
+    {
+        /// <summary>Category key → on/off. Only the keys sent are changed; locked ones are ignored.</summary>
+        public Dictionary<string, bool> Preferences { get; set; } = new Dictionary<string, bool>();
     }
 
     /// <summary>

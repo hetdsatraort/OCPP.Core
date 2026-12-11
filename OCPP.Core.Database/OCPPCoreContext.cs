@@ -61,6 +61,7 @@ namespace OCPP.Core.Database
         public virtual DbSet<EVCDTO.ServiceTicket> ServiceTickets { get; set; }
         public virtual DbSet<EVCDTO.SessionInvoice> SessionInvoices { get; set; }
         public virtual DbSet<EVCDTO.UserNotification> UserNotifications { get; set; }
+        public virtual DbSet<EVCDTO.UserEmailPreference> UserEmailPreferences { get; set; }
 
         // OCPI Tables
         public virtual DbSet<OCPIDTO.OcpiPartnerCredential> OcpiPartnerCredentials { get; set; }
@@ -1101,6 +1102,11 @@ namespace OCPP.Core.Database
                 entity.HasIndex(e => new { e.UserId, e.Active, e.IsRead, e.CreatedOn }, "IX_UserNotification_User_Tray");
                 // Email dispatcher: pending emails
                 entity.HasIndex(e => new { e.EmailStatus, e.CreatedOn }, "IX_UserNotification_EmailStatus");
+                // Admin email log: only rows that carry an email, newest first (read backwards), with the
+                // columns the log filters and the stats group by, so neither has to touch the table rows
+                entity.HasIndex(e => new { e.CreatedOn, e.RecId }, "IX_UserNotification_EmailLog")
+                    .HasFilter("[EmailTemplate] IS NOT NULL")
+                    .IncludeProperties(e => new { e.EmailStatus, e.EmailTemplate, e.UserId });
                 // One notification per event and recipient
                 entity.HasIndex(e => e.DedupeKey, "IX_UserNotification_DedupeKey")
                     .IsUnique()
@@ -1121,7 +1127,20 @@ namespace OCPP.Core.Database
                 entity.Property(e => e.EmailStatus).HasMaxLength(20).HasDefaultValue("None").IsRequired();
                 entity.Property(e => e.EmailTemplate).HasMaxLength(50);
                 entity.Property(e => e.EmailLastError).HasMaxLength(500);
+                entity.Property(e => e.EmailTo).HasMaxLength(256);
                 entity.Property(e => e.Active).HasDefaultValue(1);
+            });
+
+            modelBuilder.Entity<EVCDTO.UserEmailPreference>(entity =>
+            {
+                // A lookup by (user, category) is a seek; so is "all of one user's settings"
+                entity.HasKey(e => new { e.UserId, e.Category });
+                entity.ToTable("UserEmailPreference");
+
+                entity.Property(e => e.UserId).HasMaxLength(50).IsRequired();
+                entity.Property(e => e.Category).HasMaxLength(40).IsRequired();
+                // No store default on Enabled: EF would omit an inserted "false" (the CLR default)
+                // and the column default would turn the customer's opt-out back on
             });
 
             modelBuilder.Entity<EVCDTO.SessionInvoice>(entity =>

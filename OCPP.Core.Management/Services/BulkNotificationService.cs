@@ -7,6 +7,7 @@ using MailKit.Net.Smtp;
 using MimeKit;
 using OCPP.Core.Database;
 using OCPP.Core.Management.Models;
+using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -65,6 +66,7 @@ namespace OCPP.Core.Management.Services
         private int _failed;
         private int _skipped;
         private int _excluded;
+        private int _optedOut;
         private string _message = "Waiting to start.";
 
         public BulkNotificationState State { get { lock (_sync) { return _state; } } }
@@ -91,15 +93,19 @@ namespace OCPP.Core.Management.Services
             }
         }
 
-        public void SetRecipients(int total, int skipped, int excluded = 0)
+        public void SetRecipients(int total, int skipped, int excluded = 0, int optedOut = 0)
         {
             lock (_sync)
             {
                 _total = total;
                 _skipped += skipped;
                 _excluded = excluded;
-                _message = excluded > 0
-                    ? $"Sending to {total} recipients ({excluded} excluded as already attempted)."
+                _optedOut = optedOut;
+                var notes = new List<string>();
+                if (excluded > 0) notes.Add($"{excluded} excluded as already attempted");
+                if (optedOut > 0) notes.Add($"{optedOut} opted out of service emails");
+                _message = notes.Count > 0
+                    ? $"Sending to {total} recipients ({string.Join(", ", notes)})."
                     : $"Sending to {total} recipients.";
             }
         }
@@ -161,6 +167,7 @@ namespace OCPP.Core.Management.Services
                     Failed = _failed,
                     Skipped = _skipped,
                     Excluded = _excluded,
+                    OptedOut = _optedOut,
                     Message = _message
                 };
             }
@@ -185,6 +192,8 @@ namespace OCPP.Core.Management.Services
         public int Skipped { get; set; }
         /// <summary>TEMP: numbers left out because they were passed in ExcludePhoneNumbers (already attempted).</summary>
         public int Excluded { get; set; }
+        /// <summary>Email addresses left out because the customer turned service announcements off.</summary>
+        public int OptedOut { get; set; }
         public string Message { get; set; } = string.Empty;
     }
 
@@ -322,7 +331,7 @@ namespace OCPP.Core.Management.Services
                 var state = result == null ? BulkNotificationState.Completed : BulkNotificationState.Failed;
                 var summary = job.Type == BulkNotificationType.Sms && job.Request.DryRun
                     ? $"DRY RUN, nothing sent. Would send: {status.Total}, Excluded (already attempted): {status.Excluded}, Skipped (invalid number): {status.Skipped}."
-                    : $"Finished. Sent: {status.Sent}, Failed: {status.Failed}, Skipped: {status.Skipped}, Excluded: {status.Excluded}.";
+                    : $"Finished. Sent: {status.Sent}, Failed: {status.Failed}, Skipped: {status.Skipped}, Excluded: {status.Excluded}, Opted out: {status.OptedOut}.";
                 job.Finish(state, result ?? summary);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -350,10 +359,23 @@ namespace OCPP.Core.Management.Services
             var db = services.GetRequiredService<OCPPCoreContext>();
             var emailService = services.GetRequiredService<IEmailNotificationServices>();
 
+            // Customers who switched service announcements off are flagged in the same query
+            // (a primary-key seek on UserEmailPreference per customer, which only holds changed settings)
             var users = await db.Users.AsNoTracking()
                 .Where(u => u.Active == 1 && u.EMailID != null && u.EMailID.Trim() != "")
-                .Select(u => new { u.EMailID, u.FirstName })
+                .Select(u => new
+                {
+                    u.EMailID,
+                    u.FirstName,
+                    OptedOut = db.UserEmailPreferences.Any(p =>
+                        p.UserId == u.RecId && p.Category == EmailPreferenceCategories.ServiceUpdates && !p.Enabled)
+                })
                 .ToListAsync(ct);
+
+            // An address shared by several accounts is left out if any of them opted out
+            var optedOutEmails = new HashSet<string>(
+                users.Where(u => u.OptedOut).Select(u => u.EMailID.Trim()),
+                StringComparer.OrdinalIgnoreCase);
 
             // One email per address, even if several accounts share it
             var recipients = new List<(string Email, string Name)>();
@@ -367,13 +389,17 @@ namespace OCPP.Core.Management.Services
                     invalid++;
                     continue;
                 }
+                if (optedOutEmails.Contains(email))
+                {
+                    continue;
+                }
                 if (seen.Add(email))
                 {
                     recipients.Add((email, u.FirstName));
                 }
             }
 
-            job.SetRecipients(recipients.Count, invalid);
+            job.SetRecipients(recipients.Count, invalid, optedOut: optedOutEmails.Count);
 
             // Customers per SMTP message, as blind copies. 1 = one personal email each ("Dear {Name}").
             var batchSize = Math.Clamp(_configuration.GetValue("BulkNotification:EmailBccBatchSize", 10), 1, 50);

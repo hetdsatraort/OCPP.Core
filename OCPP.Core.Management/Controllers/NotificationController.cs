@@ -247,6 +247,145 @@ namespace OCPP.Core.Management.Controllers
         }
 
         // ─────────────────────────────────────────────────────────────────────
+        // Email preferences: which emails the signed-in customer receives
+        // ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>GET /api/Notification/email-preferences</summary>
+        [HttpGet("email-preferences")]
+        public async Task<IActionResult> GetEmailPreferences()
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId))
+                return Unauthorized(new EmailPreferencesResponse { Success = false, Message = "User not authenticated." });
+
+            try
+            {
+                return Ok(await BuildEmailPreferencesAsync(userId, "Email preferences retrieved."));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error fetching email preferences for {UserId}", userId);
+                return StatusCode(500, new EmailPreferencesResponse { Success = false, Message = "Internal server error." });
+            }
+        }
+
+        /// <summary>
+        /// Switch kinds of email on/off. Only the keys sent change; locked ones (account emails) are ignored.
+        /// PUT /api/Notification/email-preferences  { "preferences": { "ChargingReceipts": false } }
+        /// </summary>
+        [HttpPut("email-preferences")]
+        public async Task<IActionResult> UpdateEmailPreferences([FromBody] UpdateEmailPreferencesRequest request)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId))
+                return Unauthorized(new EmailPreferencesResponse { Success = false, Message = "User not authenticated." });
+
+            if (request?.Preferences == null || request.Preferences.Count == 0)
+                return BadRequest(new EmailPreferencesResponse { Success = false, Message = "No preferences to update." });
+
+            // Normalise keys to the catalog's spelling; reject anything unknown
+            var changes = new Dictionary<string, bool>();
+            foreach (var (key, enabled) in request.Preferences)
+            {
+                var definition = EmailPreferenceCategories.Find(key);
+                if (definition == null)
+                    return BadRequest(new EmailPreferencesResponse { Success = false, Message = $"Unknown email preference '{key}'." });
+                if (!definition.Locked)
+                    changes[definition.Key] = enabled;
+            }
+
+            try
+            {
+                if (changes.Count > 0)
+                {
+                    // A second request saving the same new row at the same moment loses the insert race:
+                    // reload and apply again once
+                    for (var attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            await SaveEmailPreferencesAsync(userId, changes);
+                            break;
+                        }
+                        catch (DbUpdateException) when (attempt < 2)
+                        {
+                            _dbContext.ChangeTracker.Clear();
+                        }
+                    }
+                    _logger.LogInformation("Email preferences for {UserId} updated: {Changes}", userId,
+                        string.Join(", ", changes.Select(c => $"{c.Key}={(c.Value ? "on" : "off")}")));
+                }
+
+                return Ok(await BuildEmailPreferencesAsync(userId, "Email preferences saved."));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error saving email preferences for {UserId}", userId);
+                return StatusCode(500, new EmailPreferencesResponse { Success = false, Message = "Internal server error." });
+            }
+            finally
+            {
+                _dbContext.ChangeTracker.Clear();
+            }
+        }
+
+        private async Task SaveEmailPreferencesAsync(string userId, Dictionary<string, bool> changes)
+        {
+            var now = DateTime.UtcNow;
+            var existing = await _dbContext.UserEmailPreferences
+                .Where(p => p.UserId == userId)
+                .ToListAsync();
+
+            foreach (var (category, enabled) in changes)
+            {
+                var row = existing.FirstOrDefault(p => p.Category == category);
+                if (row == null)
+                {
+                    _dbContext.UserEmailPreferences.Add(new UserEmailPreference
+                    {
+                        UserId = userId,
+                        Category = category,
+                        Enabled = enabled,
+                        UpdatedOn = now
+                    });
+                }
+                else if (row.Enabled != enabled)
+                {
+                    row.Enabled = enabled;
+                    row.UpdatedOn = now;
+                }
+            }
+
+            await _dbContext.SaveChangesAsync();
+        }
+
+        private async Task<EmailPreferencesResponse> BuildEmailPreferencesAsync(string userId, string message)
+        {
+            var user = await _dbContext.Users.AsNoTracking().FirstOrDefaultAsync(u => u.RecId == userId);
+            var saved = await _dbContext.UserEmailPreferences.AsNoTracking()
+                .Where(p => p.UserId == userId)
+                .ToDictionaryAsync(p => p.Category, p => p.Enabled);
+
+            return new EmailPreferencesResponse
+            {
+                Success = true,
+                Message = message,
+                Email = user?.EMailID?.Trim(),
+                HasValidEmail = NotificationService.HasValidEmail(user),
+                Preferences = EmailPreferenceCategories.All.Select(d => new EmailPreferenceDto
+                {
+                    Key = d.Key,
+                    Label = d.Label,
+                    Description = d.Description,
+                    Icon = d.Icon,
+                    Locked = d.Locked,
+                    // No row = never changed = on
+                    Enabled = d.Locked || !saved.TryGetValue(d.Key, out var enabled) || enabled
+                }).ToList()
+            };
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
 
         private async Task<IActionResult> SetRead(string id, bool read)
         {
