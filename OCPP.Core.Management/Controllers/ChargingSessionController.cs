@@ -2547,14 +2547,37 @@ namespace OCPP.Core.Management.Controllers
                                 if (meterDelta >= 0.001)
                                     continue;
 
-                                var ocppResult = await CallOCPPStopTransaction(chargingStation.ChargingPointId, connectorId, session.TransactionId);
-
-                                if (!ocppResult.Success)
+                                // A newer transaction already runs on this connector => this one is stale.
+                                // Close it in the DB only; sending a stop would hit the running transaction.
+                                var zeroSupersededBy = await FindSupersedingTransaction(transaction);
+                                if (zeroSupersededBy != null)
                                 {
-                                    // For sessions with a transaction we require a clean OCPP stop; without one just close the record
-                                    _logger.LogWarning("Failed to stop OCPP transaction for zero-energy session {SessionId}: {Message}",
-                                        session.RecId, ocppResult.Message);
-                                    continue;
+                                    MarkTransactionStaleClosed(transaction, transaction.MeterStart, TransactionStopReasons.StaleSuperseded);
+                                    _logger.LogWarning("Closed stale OCPP transaction {TransactionId} of zero-energy session {SessionId}: superseded by transaction {NewTransactionId}",
+                                        transaction.TransactionId, session.RecId, zeroSupersededBy.TransactionId);
+                                }
+                                else
+                                {
+                                    var ocppResult = await CallOCPPStopTransaction(chargingStation.ChargingPointId, connectorId, session.TransactionId);
+
+                                    if (!ocppResult.Success)
+                                    {
+                                        // The charger can lose a transaction (e.g. it rebooted without sending StopTransaction)
+                                        // and then rejects every stop for it. Without this the stop was retried every cycle
+                                        // forever and the session never closed. No energy was delivered, so closing it in the
+                                        // DB costs nothing.
+                                        if (session.StartTime > DateTime.UtcNow.AddMinutes(-staleCloseMinutes))
+                                        {
+                                            // For sessions with a transaction we require a clean OCPP stop first; retried next cycle
+                                            _logger.LogWarning("Failed to stop OCPP transaction for zero-energy session {SessionId}: {Message}",
+                                                session.RecId, ocppResult.Message);
+                                            continue;
+                                        }
+
+                                        MarkTransactionStaleClosed(transaction, transaction.MeterStart, TransactionStopReasons.StaleAutoClosed);
+                                        _logger.LogWarning("Closed stale OCPP transaction {TransactionId} of zero-energy session {SessionId} in DB after {Minutes} min of failed stops: {Message}",
+                                            transaction.TransactionId, session.RecId, staleCloseMinutes, ocppResult.Message);
+                                    }
                                 }
                             }
                             else

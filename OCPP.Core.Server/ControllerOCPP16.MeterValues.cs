@@ -80,6 +80,12 @@ namespace OCPP.Core.Server
                     double currentChargeKW = -1;
                     double meterKWH = -1;
                     DateTimeOffset meterTime = DateTime.UtcNow;
+                    // Grid-side (location=Inlet) energy/power: DC chargers (e.g. Bolt.Earth "BE") report it next to the
+                    // EV-side Outlet value, sometimes frozen or 0. It is only used when no EV-side value was reported,
+                    // otherwise whichever came last would win and the session meter would stand still.
+                    double inletMeterKWH = -1;
+                    DateTimeOffset inletMeterTime = DateTime.UtcNow;
+                    double inletChargeKW = -1;
                     double stateOfCharge = -1;
                     DateTimeOffset? lastSampleTime = null;
                     List<string> otherValues = new List<string>();
@@ -88,8 +94,11 @@ namespace OCPP.Core.Server
                     {
                         lastSampleTime = meterValue.Timestamp;
                         PowerSampleCollector powerSamples = new PowerSampleCollector();
+                        PowerSampleCollector inletPowerSamples = new PowerSampleCollector();
                         foreach (SampledValue sampleValue in meterValue.SampledValue)
                         {
+                            bool isInlet = sampleValue.Location == SampledValueLocation.Inlet;
+
                             if (sampleValue.Context.HasValue && sampleValue.Context != SampledValueContext.Sample_Periodic)
                             {
                                 contexts.Add(OcppEnumName(sampleValue.Context.Value));
@@ -123,7 +132,15 @@ namespace OCPP.Core.Server
                                     {
                                         Logger.LogWarning("MeterValues => Charging: unexpected unit: '{0}' (Value={1})", sampleValue.Unit, sampleValue.Value);
                                     }
-                                    powerSamples.Add(sampleKW, sampleValue.Phase?.ToString());
+                                    if (isInlet)
+                                    {
+                                        inletPowerSamples.Add(sampleKW, sampleValue.Phase?.ToString());
+                                        otherValues.Add(FormatSampledValue(sampleValue));
+                                    }
+                                    else
+                                    {
+                                        powerSamples.Add(sampleKW, sampleValue.Phase?.ToString());
+                                    }
                                 }
                                 else
                                 {
@@ -134,27 +151,39 @@ namespace OCPP.Core.Server
                                     sampleValue.Measurand == null)
                             {
                                 // charged amount of energy
-                                if (double.TryParse(sampleValue.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out meterKWH))
+                                // (parsed into a local: a failed TryParse must not leave 0 in meterKWH)
+                                if (double.TryParse(sampleValue.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double sampleKWH))
                                 {
                                     if (sampleValue.Unit == SampledValueUnit.Wh ||
                                         sampleValue.Unit == SampledValueUnit.Varh ||
                                         sampleValue.Unit == null)
                                     {
-                                        Logger.LogTrace("MeterValues => Value: '{0:0.0}' Wh", meterKWH);
+                                        Logger.LogTrace("MeterValues => Value: '{0:0.0}' Wh (Location={1})", sampleKWH, sampleValue.Location);
                                         // convert Wh => kWh
-                                        meterKWH = meterKWH / 1000;
+                                        sampleKWH = sampleKWH / 1000;
                                     }
                                     else if (sampleValue.Unit == SampledValueUnit.KWh ||
                                             sampleValue.Unit == SampledValueUnit.Kvarh)
                                     {
                                         // already kWh => OK
-                                        Logger.LogTrace("MeterValues => Value: '{0:0.0}' kWh", meterKWH);
+                                        Logger.LogTrace("MeterValues => Value: '{0:0.0}' kWh (Location={1})", sampleKWH, sampleValue.Location);
                                     }
                                     else
                                     {
                                         Logger.LogWarning("MeterValues => Value: unexpected unit: '{0}' (Value={1})", sampleValue.Unit, sampleValue.Value);
                                     }
-                                    meterTime = meterValue.Timestamp;
+
+                                    if (isInlet)
+                                    {
+                                        inletMeterKWH = sampleKWH;
+                                        inletMeterTime = meterValue.Timestamp;
+                                        otherValues.Add(FormatSampledValue(sampleValue));
+                                    }
+                                    else
+                                    {
+                                        meterKWH = sampleKWH;
+                                        meterTime = meterValue.Timestamp;
+                                    }
                                 }
                                 else
                                 {
@@ -185,6 +214,21 @@ namespace OCPP.Core.Server
                         {
                             currentChargeKW = powerSamples.ResultKW;
                         }
+                        if (inletPowerSamples.ResultKW >= 0)
+                        {
+                            inletChargeKW = inletPowerSamples.ResultKW;
+                        }
+                    }
+
+                    // Inlet values only as a fallback for chargers that report nothing else
+                    if (meterKWH < 0 && inletMeterKWH >= 0)
+                    {
+                        meterKWH = inletMeterKWH;
+                        meterTime = inletMeterTime;
+                    }
+                    if (currentChargeKW < 0 && inletChargeKW >= 0)
+                    {
+                        currentChargeKW = inletChargeKW;
                     }
 
                     // Values that weren't reported are left out instead of showing up as "-1"
