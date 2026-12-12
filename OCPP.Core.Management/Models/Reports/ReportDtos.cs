@@ -95,6 +95,8 @@ namespace OCPP.Core.Management.Models.Reports
 
         // Meta
         public string Status { get; set; }
+        /// <summary>True when EnergyKwh / TotalFeeInr / EndMeterKwh are running values of an active session, not the final bill.</summary>
+        public bool IsLiveEstimate { get; set; }
         public int? TransactionId { get; set; }
     }
 

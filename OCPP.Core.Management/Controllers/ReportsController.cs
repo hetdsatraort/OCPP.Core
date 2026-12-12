@@ -61,8 +61,9 @@ namespace OCPP.Core.Management.Controllers
 
                 var completed = sessions.Where(s => s.EndTime != DateTime.MinValue).ToList();
                 var active    = sessions.Where(s => s.EndTime == DateTime.MinValue).ToList();
+                var live      = await ActiveSessionLiveValues.LoadAsync(_dbContext, active);
 
-                ComputeAggregates(sessions, out double totalEnergy, out double totalRevenue,
+                ComputeAggregates(sessions, live, out double totalEnergy, out double totalRevenue,
                     out double totalDurationMin, out double avgSoCGain, out int socSessions);
 
                 double totalHours = totalDurationMin / 60.0;
@@ -140,10 +141,12 @@ namespace OCPP.Core.Management.Controllers
 
                 // Summary covers every page; taken before the zero-energy filter so it can say how many are hidden
                 var stats = await query
-                    .Select(s => new { s.EndTime, s.EnergyTransmitted, s.ChargingTotalFee, s.UserId })
+                    .Select(s => new { s.RecId, s.EndTime, s.EnergyTransmitted, s.ChargingTotalFee, s.UserId })
                     .ToListAsync();
+                var statsLive = await LoadLiveValuesAsync(query);
                 var summary = BuildSessionListSummary(
-                    stats.Select(s => (s.EndTime, s.EnergyTransmitted, s.ChargingTotalFee, s.UserId)), excludeZeroEnergy);
+                    stats.Select(s => (s.EndTime, EnergyOf(s.RecId, s.EnergyTransmitted, statsLive),
+                                       FeeOf(s.RecId, s.ChargingTotalFee, statsLive), s.UserId)), excludeZeroEnergy);
 
                 if (excludeZeroEnergy) query = query.ExcludeZeroEnergy();
                 int totalRecords = await query.CountAsync();
@@ -208,12 +211,14 @@ namespace OCPP.Core.Management.Controllers
                 var raw = await query
                     .Select(s => new
                     {
+                        s.RecId,
                         s.StartTime,
                         s.EndTime,
                         s.EnergyTransmitted,
                         s.ChargingTotalFee
                     })
                     .ToListAsync();
+                var live = await LoadLiveValuesAsync(query);
 
                 var groups = raw
                     .GroupBy(s => GetTrendPeriodKey(UtcToLocal(s.StartTime, tzOffsetMinutes), granularity))
@@ -225,9 +230,9 @@ namespace OCPP.Core.Management.Controllers
 
                         foreach (var s in g)
                         {
-                            double.TryParse(s.EnergyTransmitted, out double e);
-                            energy += e;
-                            if (double.TryParse(s.ChargingTotalFee,  out double r)) revenue += r;
+                            double e = EnergyOf(s.RecId, s.EnergyTransmitted, live);
+                            energy  += e;
+                            revenue += FeeOf(s.RecId, s.ChargingTotalFee, live);
 
                             bool isActive = s.EndTime == DateTime.MinValue;
                             var dur = isActive ? DateTime.UtcNow - s.StartTime : s.EndTime - s.StartTime;
@@ -311,7 +316,8 @@ namespace OCPP.Core.Management.Controllers
                 if (fromUtc.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime >= fromUtc.Value);
                 if (toUtcExclusive.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime < toUtcExclusive.Value);
 
-                var allSessions = await sessionQuery.ToListAsync();
+                var allSessions = await sessionQuery.AsNoTracking().ToListAsync();
+                var live        = await ActiveSessionLiveValues.LoadAsync(_dbContext, allSessions);
 
                 // Map station → hub
                 var stationHubMap = allStations.ToDictionary(s => s.RecId, s => s.ChargingHubId);
@@ -327,7 +333,7 @@ namespace OCPP.Core.Management.Controllers
                     int stationCount = stationsByHub.TryGetValue(hub.RecId, out var sts) ? sts.Count : 0;
                     int gunCount     = gunsByHub.TryGetValue(hub.RecId, out var gns) ? gns.Count : 0;
 
-                    ComputeAggregates(hubSessions, out double energy, out double revenue,
+                    ComputeAggregates(hubSessions, live, out double energy, out double revenue,
                         out double durationMin, out _, out _);
 
                     double hours = durationMin / 60.0;
@@ -414,7 +420,8 @@ namespace OCPP.Core.Management.Controllers
                 if (fromUtc.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime >= fromUtc.Value);
                 if (toUtcExclusive.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime < toUtcExclusive.Value);
 
-                var allSessions      = await sessionQuery.ToListAsync();
+                var allSessions      = await sessionQuery.AsNoTracking().ToListAsync();
+                var live             = await ActiveSessionLiveValues.LoadAsync(_dbContext, allSessions);
                 var sessionsByStation = allSessions.GroupBy(s => s.ChargingStationID)
                                                    .ToDictionary(g => g.Key, g => g.ToList());
 
@@ -426,7 +433,7 @@ namespace OCPP.Core.Management.Controllers
                     hubs.TryGetValue(st.ChargingHubId, out var hub);
                     int gunCount   = gunCountByStation.TryGetValue(st.RecId, out var gc) ? gc : 0;
 
-                    ComputeAggregates(stSessions, out double energy, out double revenue,
+                    ComputeAggregates(stSessions, live, out double energy, out double revenue,
                         out double durationMin, out _, out _);
 
                     double hours = durationMin / 60.0;
@@ -517,7 +524,8 @@ namespace OCPP.Core.Management.Controllers
                 if (fromUtc.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime >= fromUtc.Value);
                 if (toUtcExclusive.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime < toUtcExclusive.Value);
 
-                var allSessions    = await sessionQuery.ToListAsync();
+                var allSessions    = await sessionQuery.AsNoTracking().ToListAsync();
+                var live           = await ActiveSessionLiveValues.LoadAsync(_dbContext, allSessions);
                 var sessionsByGun  = allSessions.GroupBy(s => s.ChargingGunId)
                                                 .ToDictionary(g => g.Key, g => g.ToList());
 
@@ -535,7 +543,7 @@ namespace OCPP.Core.Management.Controllers
                     hubs.TryGetValue(station?.ChargingHubId ?? "", out var hub);
                     chargerTypes.TryGetValue(gun.ChargerTypeId ?? "", out var ct);
 
-                    ComputeAggregates(gunSessions, out double energy, out double revenue,
+                    ComputeAggregates(gunSessions, live, out double energy, out double revenue,
                         out double durationMin, out _, out _);
 
                     double chargingHours = durationMin / 60.0;
@@ -607,7 +615,8 @@ namespace OCPP.Core.Management.Controllers
                 if (fromUtc.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime >= fromUtc.Value);
                 if (toUtcExclusive.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime < toUtcExclusive.Value);
 
-                var allSessions = await sessionQuery.ToListAsync();
+                var allSessions = await sessionQuery.AsNoTracking().ToListAsync();
+                var live        = await ActiveSessionLiveValues.LoadAsync(_dbContext, allSessions);
 
                 // Group by user
                 var sessionsByUser = allSessions
@@ -637,7 +646,7 @@ namespace OCPP.Core.Management.Controllers
                         var completed  = uSessions.Where(s => s.EndTime != DateTime.MinValue).ToList();
                         users.TryGetValue(uid, out var user);
 
-                        ComputeAggregates(uSessions, out double energy, out double revenue,
+                        ComputeAggregates(uSessions, live, out double energy, out double revenue,
                             out double durationMin, out _, out _);
 
                         // Favourite hub determination
@@ -1059,6 +1068,7 @@ namespace OCPP.Core.Management.Controllers
 
             return new EnrichmentLookups
             {
+                Live         = await ActiveSessionLiveValues.LoadAsync(_dbContext, sessions),
                 Stations     = stations,
                 Hubs         = hubs,
                 Guns         = guns,
@@ -1093,6 +1103,17 @@ namespace OCPP.Core.Management.Controllers
             double.TryParse(s.EnergyTransmitted, out double energy);
             double.TryParse(s.ChargingTariff,    out double tariff);
             double.TryParse(s.ChargingTotalFee,  out double fee);
+
+            // Active: running values from the live meter (fee incl. GST, as it will be billed)
+            LiveSessionValues live = null;
+            if (isActive && e.Live != null && e.Live.TryGetValue(s.RecId, out live))
+            {
+                startMeter = live.StartMeterKwh;
+                endMeter   = live.MeterKwh;
+                energy     = live.EnergyKwh;
+                fee        = live.FeeInr;
+                if (tariff <= 0) tariff = live.TariffPerKwh;
+            }
 
             double? batteryKwh = null;
             if (capacity != null && double.TryParse(capacity.BatteryCapcacity, out double cap))
@@ -1134,12 +1155,35 @@ namespace OCPP.Core.Management.Controllers
                 SoCEndPct            = s.SoCEnd.HasValue   ? Math.Round(s.SoCEnd.Value, 1)   : (double?)null,
                 SoCGainPct           = socGain.HasValue     ? Math.Round(socGain.Value, 1)    : (double?)null,
                 Status               = isActive ? "Active" : "Completed",
+                IsLiveEstimate       = live != null,
                 TransactionId        = s.TransactionId
             };
         }
 
+        /// <summary>Running energy / fee of the active sessions in <paramref name="query"/> (they store "0" until closed).</summary>
+        private async Task<Dictionary<string, LiveSessionValues>> LoadLiveValuesAsync(IQueryable<ChargingSession> query)
+        {
+            var active = await query.AsNoTracking().Where(s => s.EndTime == DateTime.MinValue).ToListAsync();
+            return await ActiveSessionLiveValues.LoadAsync(_dbContext, active);
+        }
+
+        /// <summary>Energy of a session: its running value while active, else what was recorded at close.</summary>
+        private static double EnergyOf(string recId, string energyTransmitted, IReadOnlyDictionary<string, LiveSessionValues> live)
+        {
+            if (live != null && recId != null && live.TryGetValue(recId, out var l)) return l.EnergyKwh;
+            return double.TryParse(energyTransmitted, out double e) ? e : 0;
+        }
+
+        /// <summary>Fee of a session (incl. GST): its running value while active, else what was billed.</summary>
+        private static double FeeOf(string recId, string chargingTotalFee, IReadOnlyDictionary<string, LiveSessionValues> live)
+        {
+            if (live != null && recId != null && live.TryGetValue(recId, out var l)) return l.FeeInr;
+            return double.TryParse(chargingTotalFee, out double r) ? r : 0;
+        }
+
         private static void ComputeAggregates(
             List<ChargingSession> sessions,
+            IReadOnlyDictionary<string, LiveSessionValues> live,
             out double totalEnergy, out double totalRevenue,
             out double totalDurationMin, out double avgSoCGain, out int socSessions)
         {
@@ -1148,8 +1192,8 @@ namespace OCPP.Core.Management.Controllers
 
             foreach (var s in sessions)
             {
-                if (double.TryParse(s.EnergyTransmitted, out double e)) totalEnergy  += e;
-                if (double.TryParse(s.ChargingTotalFee,  out double r)) totalRevenue += r;
+                totalEnergy  += EnergyOf(s.RecId, s.EnergyTransmitted, live);
+                totalRevenue += FeeOf(s.RecId, s.ChargingTotalFee, live);
 
                 bool isActive = s.EndTime == DateTime.MinValue;
                 var dur = isActive ? DateTime.UtcNow - s.StartTime : s.EndTime - s.StartTime;
@@ -1170,7 +1214,7 @@ namespace OCPP.Core.Management.Controllers
         /// they are left out of every total but still counted in ZeroEnergySessions.
         /// </summary>
         private static SessionListSummaryDto BuildSessionListSummary(
-            IEnumerable<(DateTime EndTime, string Energy, string Fee, string UserId)> sessions, bool excludeZeroEnergy)
+            IEnumerable<(DateTime EndTime, double Energy, double Fee, string UserId)> sessions, bool excludeZeroEnergy)
         {
             var summary = new SessionListSummaryDto();
             var users   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1179,7 +1223,7 @@ namespace OCPP.Core.Management.Controllers
             foreach (var s in sessions)
             {
                 bool isActive = s.EndTime == DateTime.MinValue;
-                double.TryParse(s.Energy, out double e);
+                double e = s.Energy;
 
                 if (!isActive && e < ZeroEnergyThresholdKwh)
                 {
@@ -1188,8 +1232,8 @@ namespace OCPP.Core.Management.Controllers
                 }
 
                 summary.TotalSessions++;
-                energy += e;
-                if (double.TryParse(s.Fee, out double r)) revenue += r;
+                energy  += e;
+                revenue += s.Fee;
                 if (!string.IsNullOrEmpty(s.UserId)) users.Add(s.UserId);
 
                 if (isActive) summary.ActiveSessions++;
@@ -1586,6 +1630,8 @@ namespace OCPP.Core.Management.Controllers
         // ── Inner helper class for bulk lookups ───────────────────────────────
         private class EnrichmentLookups
         {
+            /// <summary>Running values of the active sessions, by session RecId.</summary>
+            public Dictionary<string, LiveSessionValues>    Live          { get; set; }
             public Dictionary<string, ChargingStation>      Stations      { get; set; }
             public Dictionary<string, ChargingHub>          Hubs          { get; set; }
             public Dictionary<string, ChargingGuns>         Guns          { get; set; }

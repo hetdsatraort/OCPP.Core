@@ -59,6 +59,8 @@ namespace OCPP.Core.Management.Models.ChargingSession
         public string ChargingSpeed { get; set; }
         public string ChargingTariff { get; set; }
         public string ChargingTotalFee { get; set; }
+        /// <summary>True when EnergyTransmitted / ChargingTotalFee / ChargingSpeed are running values of an active session, not the final bill.</summary>
+        public bool IsLiveEstimate { get; set; }
         public string Status { get; set; }
         public TimeSpan? Duration { get; set; }
         public int Active { get; set; }

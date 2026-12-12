@@ -15,6 +15,7 @@ using OCPP.Core.Management.Services.Notifications;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -1100,7 +1101,8 @@ namespace OCPP.Core.Management.Controllers
 
                 // Get user vehicle details for SOC calculation
                 var userVehicle = await _dbContext.UserVehicles
-                    .Where(v => v.UserId == session.UserId && (string.IsNullOrEmpty(session.VehicleId) ? v.RecId == session.VehicleId : v.DefaultConfig == 1) && v.Active == 1)
+                    // The vehicle picked for this session, else the user's default one
+                    .Where(v => v.UserId == session.UserId && (!string.IsNullOrEmpty(session.VehicleId) ? v.RecId == session.VehicleId : v.DefaultConfig == 1) && v.Active == 1)
                     .FirstOrDefaultAsync();
 
                 double? batteryCapacity = null;
@@ -1223,16 +1225,6 @@ namespace OCPP.Core.Management.Controllers
                             averageChargingSpeed = energyConsumed / elapsedTime.TotalHours;
                         }
 
-                        // Peak charging speed from power output if available
-                        if (!string.IsNullOrEmpty(powerOutput) && double.TryParse(powerOutput, out double power))
-                        {
-                            peakChargingSpeed = power;
-                        }
-                        else
-                        {
-                            peakChargingSpeed = averageChargingSpeed; // Fallback
-                        }
-
                         if (isActiveSession)
                         {
                             _logger.LogInformation($"Real-time update for session {sessionId}: {energyConsumed:F2} kWh consumed, ₹{calculatedCost:F2} estimated");
@@ -1294,7 +1286,6 @@ namespace OCPP.Core.Management.Controllers
                 double? socChange = null;
                 double? socChangePercentage = null;
                 double? estimatedRange = null;
-                double? chargingEfficiency = null;
                 var duration = (actualEndTime ?? DateTime.UtcNow) - actualStartTime;
 
                 // Handle negative durations - set to zero if negative
@@ -1304,38 +1295,6 @@ namespace OCPP.Core.Management.Controllers
                     _logger.LogWarning($"Negative duration detected for session {sessionId}. Setting duration to zero.");
                 }
 
-                if (batteryCapacity.HasValue && batteryCapacity.Value > 0 && energyConsumed > 0)
-                {
-                    // SOC change in kWh
-                    socChange = energyConsumed;
-
-                    // SOC change as percentage
-                    socChangePercentage = (energyConsumed / batteryCapacity.Value) * 100;
-
-                    // Estimated range added (assuming 4-5 km per kWh average for EVs)
-                    estimatedRange = energyConsumed * 4.5;
-
-                    // Charging efficiency (typically 85-95% for EVs)
-                    // If we have power output, we can estimate losses
-                    if (!string.IsNullOrEmpty(powerOutput) && double.TryParse(powerOutput, out double maxPower))
-                    {
-                        if (duration.TotalHours > 0)
-                        {
-                            double theoreticalEnergy = maxPower * duration.TotalHours;
-                            if (theoreticalEnergy > 0)
-                            {
-                                chargingEfficiency = (energyConsumed / theoreticalEnergy) * 100;
-                                // Cap at realistic values
-                                chargingEfficiency = Math.Min(chargingEfficiency.Value, 100);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // Assume typical efficiency
-                        chargingEfficiency = 90.0;
-                    }
-                }
 
                 double? currentSoC = null;
                 DateTime? currentSoCTime = null;
@@ -1361,6 +1320,55 @@ namespace OCPP.Core.Management.Controllers
                 {
                     session.SoCStart = currentSoC;
                 }
+
+                // Battery impact: the SoC the car reported when there is one, else energy ÷ capacity (ignores losses)
+                if (batteryCapacity.HasValue && batteryCapacity.Value > 0 && energyConsumed > 0)
+                {
+                    socChangePercentage = socGain.HasValue && socGain.Value > 0
+                        ? socGain.Value
+                        : (energyConsumed / batteryCapacity.Value) * 100;
+                    socChange = batteryCapacity.Value * socChangePercentage.Value / 100;
+                    estimatedRange = socChange.Value * 4.5;   // ~4.5 km per kWh stored
+                }
+
+                // Charging efficiency = energy that reached the battery (capacity × SoC gain) ÷ energy metered by the
+                // charger. Needs real SoC readings: SoC is whole percents, so small gains are too coarse, and a value
+                // outside 50–100% means the vehicle's battery capacity on file doesn't match the car.
+                double? chargingEfficiency = null;
+                if (batteryCapacity.HasValue && batteryCapacity.Value > 0 &&
+                    socGain.HasValue && socGain.Value >= 5 && energyConsumed >= 1)
+                {
+                    double storedKwh = batteryCapacity.Value * socGain.Value / 100;
+                    double efficiency = storedKwh / energyConsumed * 100;
+                    if (efficiency >= 50 && efficiency <= 100)
+                        chargingEfficiency = efficiency;
+                }
+
+                // Peak: the highest power the charger reported (or the steepest rise of its energy register) during
+                // this session, from the meter values in MessageLog. Not the gun's rated output, which real
+                // chargers routinely exceed slightly (an "11 kW" AC point delivers up to ~11.5 kW).
+                double? measuredPeak = null;
+                string peakSource = "Not available";
+                if (chargingStation != null && chargingGun != null && int.TryParse(chargingGun.ConnectorId, out int peakConnectorId))
+                {
+                    try
+                    {
+                        var powerStats = await SessionPowerProfile.LoadAsync(_dbContext, chargingStation.ChargingPointId, peakConnectorId,
+                            actualStartTime, (actualEndTime ?? DateTime.UtcNow).AddMinutes(1), session.TransactionId);
+                        measuredPeak = powerStats.PeakKw;
+                        if (powerStats.PeakReportedKw.HasValue && powerStats.PeakReportedKw >= (powerStats.PeakFromMeterKw ?? 0))
+                            peakSource = "Charger reported";
+                        else if (powerStats.PeakFromMeterKw.HasValue)
+                            peakSource = "Meter readings";
+                    }
+                    catch (Exception peakEx)
+                    {
+                        _logger.LogWarning(peakEx, "GetChargingSessionDetails: could not read meter values for peak power of session {SessionId}", sessionId);
+                    }
+                }
+                // The session-wide average can't be beaten by the peak; samples can miss the busiest stretch
+                peakChargingSpeed = measuredPeak.HasValue ? Math.Max(measuredPeak.Value, averageChargingSpeed) : averageChargingSpeed;
+                if (!measuredPeak.HasValue) peakSource = "No meter samples — showing average";
 
                 var walletTransaction = new WalletTransactionDto();
 
@@ -1439,11 +1447,11 @@ namespace OCPP.Core.Management.Controllers
                         // State of Charge (SOC) Details
                         StateOfCharge = batteryCapacity.HasValue ? new
                         {
-                            SocChange = socChange.HasValue ? Math.Round(socChange.Value, 2) : 12,
-                            SocChangePercentage = socChangePercentage.HasValue ? Math.Round(socChangePercentage.Value, 1) : 2,
+                            SocChange = socChange.HasValue ? Math.Round(socChange.Value, 2) : 0,
+                            SocChangePercentage = socChangePercentage.HasValue ? Math.Round(socChangePercentage.Value, 1) : 0,
                             BatteryCapacity = Math.Round(batteryCapacity.Value, 1),
                             BatteryCapacityUnit = batteryCapacityUnit ?? "kWh",
-                            EstimatedRangeAdded = estimatedRange.HasValue ? Math.Round(estimatedRange.Value, 0) : 4,
+                            EstimatedRangeAdded = estimatedRange.HasValue ? Math.Round(estimatedRange.Value, 0) : 0,
                             EstimatedRangeUnit = "km",
                             Description = socChangePercentage.HasValue
                                 ? $"Battery charged by {Math.Round(socChangePercentage.Value, 1)}% (~{Math.Round(estimatedRange.Value, 0)} km range added)"
@@ -1465,12 +1473,14 @@ namespace OCPP.Core.Management.Controllers
                         {
                             AverageChargingSpeed = Math.Round(averageChargingSpeed, 2),
                             PeakChargingSpeed = Math.Round(peakChargingSpeed, 2),
+                            PeakSource = peakSource,
                             Unit = "kW",
-                            ChargingEfficiency = chargingEfficiency.HasValue ? Math.Round(chargingEfficiency.Value, 1) : 80,
+                            // null = can't be measured for this session (no SoC readings / battery capacity on file)
+                            ChargingEfficiency = chargingEfficiency.HasValue ? Math.Round(chargingEfficiency.Value, 1) : (double?)null,
                             EfficiencyUnit = "%",
                             Description = chargingEfficiency.HasValue
-                                ? $"Average {Math.Round(averageChargingSpeed, 1)} kW (estimated) charging at {Math.Round(chargingEfficiency.Value, 1)}% efficiency"
-                                : $"Average charging speed: {Math.Round(averageChargingSpeed, 1)} kW"
+                                ? $"Average {Math.Round(averageChargingSpeed, 1)} kW over {(duration.Hours > 0 ? $"{duration.Hours}h {duration.Minutes}m" : $"{duration.Minutes}m")}; {Math.Round(chargingEfficiency.Value, 1)}% of the metered energy reached the battery (from the car's SoC readings)"
+                                : $"Average {Math.Round(averageChargingSpeed, 1)} kW over {(duration.Hours > 0 ? $"{duration.Hours}h {duration.Minutes}m" : $"{duration.Minutes}m")}. Efficiency needs the car's start and end SoC and its battery capacity."
                         },
 
                         // Charger Information
@@ -1783,11 +1793,16 @@ namespace OCPP.Core.Management.Controllers
                 // Use database aggregation for summary calculations - MUCH faster!
                 var summaryData = await query.Select(s => new
                 {
+                    RecId = s.RecId,
                     EnergyTransmitted = s.EnergyTransmitted,
                     ChargingTotalFee = s.ChargingTotalFee,
                     StartTime = s.StartTime,
                     EndTime = s.EndTime
                 }).ToListAsync();
+
+                // Active sessions only get energy/fee when they are closed: use their running values instead of "0"
+                var activeSessions = await query.AsNoTracking().Where(s => s.EndTime == DateTime.MinValue).ToListAsync();
+                var liveValues = await ActiveSessionLiveValues.LoadAsync(_dbContext, activeSessions);
 
                 double totalEnergyTransmitted = 0;
                 decimal totalChargingTotalFee = 0;
@@ -1795,16 +1810,24 @@ namespace OCPP.Core.Management.Controllers
 
                 foreach (var item in summaryData)
                 {
-                    if (!string.IsNullOrEmpty(item.EnergyTransmitted) &&
-                        double.TryParse(item.EnergyTransmitted, out double energy))
+                    if (liveValues.TryGetValue(item.RecId, out var live))
                     {
-                        totalEnergyTransmitted += energy;
+                        totalEnergyTransmitted += live.EnergyKwh;
+                        totalChargingTotalFee += (decimal)live.FeeInr;
                     }
-
-                    if (!string.IsNullOrEmpty(item.ChargingTotalFee) &&
-                        decimal.TryParse(item.ChargingTotalFee, out decimal fee))
+                    else
                     {
-                        totalChargingTotalFee += fee;
+                        if (!string.IsNullOrEmpty(item.EnergyTransmitted) &&
+                            double.TryParse(item.EnergyTransmitted, out double energy))
+                        {
+                            totalEnergyTransmitted += energy;
+                        }
+
+                        if (!string.IsNullOrEmpty(item.ChargingTotalFee) &&
+                            decimal.TryParse(item.ChargingTotalFee, out decimal fee))
+                        {
+                            totalChargingTotalFee += fee;
+                        }
                     }
 
                     if (item.EndTime != DateTime.MinValue)
@@ -1859,7 +1882,8 @@ namespace OCPP.Core.Management.Controllers
                 var sessionDtos = new System.Collections.Generic.List<ChargingSessionDto>();
                 foreach (var session in pagedSessions)
                 {
-                    sessionDtos.Add(MapToChargingSessionDtoFast(session, stations, hubs, gunsDict, connectorDict));
+                    liveValues.TryGetValue(session.RecId, out var live);
+                    sessionDtos.Add(MapToChargingSessionDtoFast(session, stations, hubs, gunsDict, connectorDict, live));
                 }
 
                 return Ok(new ChargingSessionResponseDto
@@ -3014,7 +3038,8 @@ namespace OCPP.Core.Management.Controllers
             Dictionary<string, Database.EVCDTO.ChargingStation> stations,
             Dictionary<string, Database.EVCDTO.ChargingHub> hubs,
             Dictionary<string, Database.EVCDTO.ChargingGuns> guns,
-            Dictionary<string, Database.ConnectorStatus> connectorStatuses)
+            Dictionary<string, Database.ConnectorStatus> connectorStatuses,
+            LiveSessionValues live = null)
         {
             Database.EVCDTO.ChargingStation chargingStation = null;
             stations.TryGetValue(session.ChargingStationID, out chargingStation);
@@ -3071,13 +3096,15 @@ namespace OCPP.Core.Management.Controllers
                 ConnectorName = connectorStatus?.ConnectorName,
                 StartMeterReading = session.StartMeterReading,
                 EndMeterReading = session.EndMeterReading,
-                CurrentMeterReading = isActive ? connectorStatus?.LastMeter : null,
-                EnergyTransmitted = session.EnergyTransmitted,
+                CurrentMeterReading = isActive ? (live?.MeterKwh ?? connectorStatus?.LastMeter) : null,
+                // Active: running values (fee incl. GST, as it will be billed); completed: what was billed
+                EnergyTransmitted = live != null ? live.EnergyKwh.ToString("F3", CultureInfo.InvariantCulture) : session.EnergyTransmitted,
                 StartTime = session.StartTime,
                 EndTime = endTime,
-                ChargingSpeed = session.ChargingSpeed,
+                ChargingSpeed = live != null ? live.AverageKw.ToString("F2", CultureInfo.InvariantCulture) : session.ChargingSpeed,
                 ChargingTariff = session.ChargingTariff,
-                ChargingTotalFee = session.ChargingTotalFee,
+                ChargingTotalFee = live != null ? live.FeeInr.ToString("F2", CultureInfo.InvariantCulture) : session.ChargingTotalFee,
+                IsLiveEstimate = live != null,
                 Status = isActive ? "Active" : "Completed",
                 Duration = duration,
                 Active = session.Active,
