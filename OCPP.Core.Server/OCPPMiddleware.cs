@@ -396,8 +396,8 @@ namespace OCPP.Core.Server
                     string apiKeyCaller = context.Request.Headers["X-API-Key"].FirstOrDefault();
                     if (apiKeyConfig == apiKeyCaller)
                     {
-                        // API-Key matches
-                        _logger.LogInformation("OCPPMiddleware => Success: X-API-Key matches");
+                        // API-Key matches IMPORTANT TO CHECK API KEY WITHOUT PHYSICAL INSPECTION
+                        // _logger.LogInformation("OCPPMiddleware => Success: X-API-Key matches");
                     }
                     else
                     {
