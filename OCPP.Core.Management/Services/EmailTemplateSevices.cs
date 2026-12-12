@@ -11,6 +11,7 @@ using System.Net.Mail;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using MailKit.Net.Smtp;
 using MimeKit;
@@ -86,12 +87,79 @@ namespace OCPP.Core.Management.Services
             message.To.Add(MailboxAddress.Parse(toEmail));
             message.Subject = subject;
 
-            message.Body = new BodyBuilder
-            {
-                HtmlBody = htmlBody
-            }.ToMessageBody();
+            ApplyIdAndBody(message, senderEmail, htmlBody);
 
             return message;
+        }
+
+        /// <summary>
+        /// Spam-filter hygiene shared by every outgoing message:
+        /// - Message-ID on the sender's domain (e.g. &lt;…@hycharge.in&gt;) instead of the server's bare
+        ///   machine name, which MimeKit uses by default.
+        /// - multipart/alternative with a plain-text version alongside the HTML.
+        /// </summary>
+        internal static void ApplyIdAndBody(MimeMessage message, string senderEmail, string htmlBody)
+        {
+            var sender = senderEmail ?? string.Empty;
+            var at = sender.LastIndexOf('@');
+            var domain = at >= 0 && at < sender.Length - 1 ? sender.Substring(at + 1).Trim() : "hycharge.in";
+            message.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId(domain);
+
+            message.Body = new BodyBuilder
+            {
+                HtmlBody = htmlBody,
+                TextBody = HtmlToPlainText(htmlBody)
+            }.ToMessageBody();
+        }
+
+        private static readonly RegexOptions HtmlRx = RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant;
+
+        /// <summary>
+        /// Rough plain-text rendering of an email template: drops head/style/script, turns block ends
+        /// into line breaks, keeps web links as "text: url", strips the remaining tags and decodes entities.
+        /// </summary>
+        internal static string HtmlToPlainText(string html)
+        {
+            if (string.IsNullOrWhiteSpace(html)) return string.Empty;
+
+            var text = Regex.Replace(html, @"<(head|style|script|title)\b.*?</\1\s*>", " ", HtmlRx);
+            text = Regex.Replace(text, @"<!--.*?-->", " ", HtmlRx);
+
+            // Links: keep the address of web links so buttons still work in the text version
+            text = Regex.Replace(text, @"<a\b[^>]*?href\s*=\s*[""']([^""']*)[""'][^>]*>(.*?)</a\s*>", m =>
+            {
+                var href = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
+                var label = Regex.Replace(m.Groups[2].Value, @"<[^>]+>", " ", HtmlRx);
+                label = Regex.Replace(System.Net.WebUtility.HtmlDecode(label), @"\s+", " ").Trim();
+                var isWeb = href.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                         || href.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                if (!isWeb || label.Equals(href, StringComparison.OrdinalIgnoreCase)) return label.Length > 0 ? label : href;
+                return label.Length > 0 ? $"{label}: {href}" : href;
+            }, HtmlRx);
+
+            text = Regex.Replace(text, @"<br\s*/?>", "\n", HtmlRx);
+            text = Regex.Replace(text, @"</(p|div|tr|table|h[1-6]|li|ul|ol)\s*>", "\n", HtmlRx);
+            text = Regex.Replace(text, @"</t[dh]\s*>", " ", HtmlRx);
+            text = Regex.Replace(text, @"<[^>]+>", " ", HtmlRx);
+            text = System.Net.WebUtility.HtmlDecode(text).Replace(' ', ' ');
+
+            // Tidy whitespace: trim each line, collapse runs of spaces and of blank lines
+            var lines = text.Replace("\r", "").Split('\n');
+            var sb = new StringBuilder();
+            var blank = true;
+            foreach (var raw in lines)
+            {
+                var line = Regex.Replace(raw, @"[ \t]+", " ").Trim();
+                if (line.Length == 0)
+                {
+                    if (!blank) sb.Append('\n');
+                    blank = true;
+                    continue;
+                }
+                sb.Append(line).Append('\n');
+                blank = false;
+            }
+            return sb.ToString().Trim();
         }
 
 
@@ -157,7 +225,7 @@ namespace OCPP.Core.Management.Services
             message.From.Add(from);
             message.To.Add(new MailboxAddress("HyCharge", _senderEmail));
             message.Subject = subject;
-            message.Body = new BodyBuilder { HtmlBody = htmlBody }.ToMessageBody();
+            EmailTemplateSevices.ApplyIdAndBody(message, _senderEmail, htmlBody);
 
             var envelopeRecipients = new System.Collections.Generic.List<MailboxAddress>();
             foreach (var email in bccEmails)
