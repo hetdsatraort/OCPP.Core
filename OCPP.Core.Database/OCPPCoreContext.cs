@@ -135,6 +135,9 @@ namespace OCPP.Core.Database
 
                 entity.HasIndex(e => e.LogTime, "IX_MessageLog_ChargePointId");
 
+                // One connector's messages over a time window (session peak power from MeterValues, fault/issue views)
+                entity.HasIndex(e => new { e.ChargePointId, e.ConnectorId, e.LogTime }, "IX_MessageLog_ChargePointId_ConnectorId_LogTime");
+
                 entity.Property(e => e.ChargePointId)
                     .IsRequired()
                     .HasMaxLength(100);

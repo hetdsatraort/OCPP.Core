@@ -192,6 +192,10 @@ namespace OCPP.Core.Management
             // Sync all gun statuses periodically (configurable via GunStatus:CheckIntervalSeconds)
             services.AddHostedService<GunStatusService>();
 
+            // Delete MessageLog rows past MessageLogPurge:RetentionDays (default 90)
+            services.Configure<MessageLogPurgeOptions>(Configuration.GetSection(MessageLogPurgeOptions.SectionName));
+            services.AddHostedService<MessageLogPurgeService>();
+
             // Legacy (pre-migration prod) → this database sync; off unless LegacySync:Enabled = true.
             // Manual only: a run happens only when an operator calls api/LegacySync. There is no schedule.
             services.Configure<LegacySyncOptions>(Configuration.GetSection(LegacySyncOptions.SectionName));
