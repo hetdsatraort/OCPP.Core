@@ -216,7 +216,9 @@ namespace OCPP.Core.Management.Controllers
                 if (chargePoint == null)
                     return Ok(new { success = false, message = "Chargepoint not found" });
 
-                var query = FilterLogs(chargePointId, connectorId, messages, hours);
+                // Always bounded: no hours (old "All time") or anything longer becomes 3 months
+                int window = hours is > 0 and <= MaxWindowHours ? hours.Value : MaxWindowHours;
+                var query = FilterLogs(chargePointId, connectorId, messages, window);
                 if (from.HasValue)
                     query = query.Where(m => m.LogTime >= from.Value);
                 if (to.HasValue)
@@ -260,19 +262,23 @@ namespace OCPP.Core.Management.Controllers
             }
         }
 
-        /// <summary>Longest window the log export accepts — 30 days.</summary>
-        private const int MaxExportHours = 24 * 30;
+        /// <summary>
+        /// Longest window (3 months) for the log table, the log export, the faulted monitor and protocol
+        /// issues. MessageLog is purged past MessageLogPurge:RetentionDays (90 by default) anyway, and an
+        /// unbounded log query counted a charger's whole history and timed out.
+        /// </summary>
+        private const int MaxWindowHours = 24 * 90;
 
         /// <summary>
         /// Row cap for one export. A chatty charger (MeterValues every few seconds across several
-        /// connectors) can log a lot in 30 days; past this, the newest rows are kept and the Info
+        /// connectors) can log a lot in 3 months; past this, the newest rows are kept and the Info
         /// sheet says the export was truncated.
         /// </summary>
         private const int MaxExportRows = 200_000;
 
         /// <summary>
         /// Excel (.xlsx) export of the message log for the last <paramref name="hours"/> hours
-        /// (1..720), honouring the same connector / message-type filters as <see cref="GetLogs"/>.
+        /// (1..2160), honouring the same connector / message-type filters as <see cref="GetLogs"/>.
         /// The window is computed here against UTC — LogTime is written with DateTime.UtcNow by
         /// OCPP.Core.Server — so the client's clock and timezone don't affect which rows are
         /// included. <paramref name="tzOffsetMinutes"/> (minutes east of UTC, same convention as
@@ -290,8 +296,8 @@ namespace OCPP.Core.Management.Controllers
             if (!IsAdmin())
                 return StatusCode((int)HttpStatusCode.Unauthorized);
 
-            if (hours < 1 || hours > MaxExportHours)
-                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxExportHours}" });
+            if (hours < 1 || hours > MaxWindowHours)
+                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxWindowHours}" });
             if (Math.Abs(tzOffsetMinutes) > 14 * 60)
                 return BadRequest(new { success = false, message = "tzOffsetMinutes is out of range" });
 
@@ -501,7 +507,7 @@ namespace OCPP.Core.Management.Controllers
 
         /// <summary>
         /// Overview of every chargepoint that reported Status=Faulted in a StatusNotification during the
-        /// last <paramref name="hours"/> hours (default 48, max 720): how many Faulted notifications reached
+        /// last <paramref name="hours"/> hours (default 48, max 2160 = 3 months): how many Faulted notifications reached
         /// us, on which connectors, the reasons the charger gave (Info / ErrorCode / VendorErrorCode), and
         /// whether a connector is still Faulted now (ConnectorStatus.LastStatus).
         ///
@@ -514,8 +520,8 @@ namespace OCPP.Core.Management.Controllers
             if (!IsAdmin())
                 return StatusCode((int)HttpStatusCode.Unauthorized);
 
-            if (hours < 1 || hours > MaxExportHours)
-                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxExportHours}" });
+            if (hours < 1 || hours > MaxWindowHours)
+                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxWindowHours}" });
 
             try
             {
@@ -784,7 +790,7 @@ namespace OCPP.Core.Management.Controllers
 
         /// <summary>
         /// Second view of the fault monitor: everything the OCPP server accepted but could not apply, had to
-        /// rewrite, or rejected during the last <paramref name="hours"/> hours (default 48, max 720):
+        /// rewrite, or rejected during the last <paramref name="hours"/> hours (default 48, max 2160 = 3 months):
         ///   • notApplied — transaction messages for an unknown / already closed / foreign transaction,
         ///     acknowledged without changes (StopTransaction, TransactionEvent: "NotApplied")
         ///   • normalized — non-standard 1.6 payloads rewritten before processing ("Normalized": unknown stop
@@ -801,8 +807,8 @@ namespace OCPP.Core.Management.Controllers
             if (!IsAdmin())
                 return StatusCode((int)HttpStatusCode.Unauthorized);
 
-            if (hours < 1 || hours > MaxExportHours)
-                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxExportHours}" });
+            if (hours < 1 || hours > MaxWindowHours)
+                return BadRequest(new { success = false, message = $"hours must be between 1 and {MaxWindowHours}" });
 
             try
             {
