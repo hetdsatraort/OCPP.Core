@@ -78,16 +78,32 @@ namespace OCPP.Core.Management.Controllers
                     })
                     .ToDictionaryAsync(x => x.ChargePointId, x => x);
 
+                // Hub of each chargepoint, through its active station in an active hub (for the "By hub" view).
+                // A chargepoint with no such station has no hub.
+                var hubByChargePoint = (await (
+                        from s in _dbContext.ChargingStations
+                        join h in _dbContext.ChargingHubs on s.ChargingHubId equals h.RecId
+                        where s.Active == 1 && h.Active == 1 && s.ChargingPointId != null
+                        orderby s.CreatedOn
+                        select new { s.ChargingPointId, HubId = h.RecId, h.ChargingHubName, h.City })
+                        .ToListAsync())
+                    .GroupBy(x => x.ChargingPointId, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
                 var result = chargePoints.Select(cp =>
                 {
                     connectorSummary.TryGetValue(cp.ChargePointId, out var summary);
+                    hubByChargePoint.TryGetValue(cp.ChargePointId, out var hub);
                     return new
                     {
                         chargePointId = cp.ChargePointId,
                         name = cp.Name,
                         comment = cp.Comment,
                         connectorCount = summary?.Count ?? 0,
-                        lastActivity = summary?.LastActivity
+                        lastActivity = summary?.LastActivity,
+                        hubId = hub?.HubId,
+                        hubName = hub?.ChargingHubName,
+                        hubCity = hub?.City
                     };
                 });
 
@@ -505,11 +521,117 @@ namespace OCPP.Core.Management.Controllers
 
         private static string NullIfBlank(string s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
+        /// <summary>One Status=Faulted StatusNotification, parsed from MessageLog.Result.</summary>
+        private sealed class FaultedEventRow
+        {
+            public string ChargePointId { get; set; }
+            public int? ConnectorId { get; set; }
+            public DateTime LogTime { get; set; }
+            public string Status { get; set; }
+            public string Info { get; set; }
+            public string ErrorCode { get; set; }
+            public string VendorErrorCode { get; set; }
+            public string VendorId { get; set; }
+            public string ChargerTimestamp { get; set; }
+            public string Normalized { get; set; }
+            public bool IsEmergencyStop { get; set; }
+        }
+
+        /// <summary>One chargepoint's group in the fault monitor (serialized camelCase).</summary>
+        private sealed class FaultedChargePointDto
+        {
+            public string ChargePointId { get; set; }
+            public string Name { get; set; }
+            public int Count { get; set; }
+            public DateTime FirstSeen { get; set; }
+            public DateTime LastSeen { get; set; }
+            public List<int> ConnectorIds { get; set; }
+            public List<int> StillFaultedConnectorIds { get; set; }
+            public List<object> Reasons { get; set; }
+            public List<object> Events { get; set; }
+        }
+
+        /// <summary>
+        /// "EmergencyStop", "Emergency stop pressed", "EMERGENCY_STOP", "E-Stop", "ESTOP"… Chargers report it
+        /// in different fields: OCPP 1.6 has no EmergencyStop error code, so most send OtherError plus a
+        /// VendorErrorCode or Info text, and some send errorCode 'EmergencyStop', which the server
+        /// normalizes to OtherError and records in Normalized.
+        /// </summary>
+        private static readonly Regex EmergencyStopRegex = new Regex(
+            @"emergency[\s_-]*stop|\be[\s_-]?stop\b",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static bool IsEmergencyStop(FaultedEventRow e) =>
+            new[] { e.VendorErrorCode, e.Info, e.ErrorCode, e.Normalized }
+                .Any(v => !string.IsNullOrEmpty(v) && EmergencyStopRegex.IsMatch(v));
+
+        /// <summary>Groups Faulted events per chargepoint: still-faulted first, then most faults, then most recent.</summary>
+        private static List<FaultedChargePointDto> BuildFaultedChargePoints(
+            IEnumerable<FaultedEventRow> events,
+            Dictionary<string, string> names,
+            Func<string, List<int>> stillFaultedFor)
+        {
+            return events
+                .GroupBy(e => e.ChargePointId, StringComparer.OrdinalIgnoreCase)
+                .Select(g =>
+                {
+                    var ordered = g.OrderByDescending(e => e.LogTime).ToList();
+                    var latest = ordered[0];
+                    names.TryGetValue(g.Key, out var name);
+
+                    return new FaultedChargePointDto
+                    {
+                        ChargePointId = latest.ChargePointId,
+                        Name = name,
+                        Count = ordered.Count,
+                        FirstSeen = ordered[^1].LogTime,
+                        LastSeen = latest.LogTime,
+                        ConnectorIds = ordered.Where(e => e.ConnectorId.HasValue).Select(e => e.ConnectorId.Value).Distinct().OrderBy(id => id).ToList(),
+                        StillFaultedConnectorIds = stillFaultedFor(g.Key),
+                        Reasons = ordered
+                            .GroupBy(e => new { e.Info, e.ErrorCode, e.VendorErrorCode })
+                            .Select(r => new
+                            {
+                                info = r.Key.Info,
+                                errorCode = r.Key.ErrorCode,
+                                vendorErrorCode = r.Key.VendorErrorCode,
+                                count = r.Count(),
+                                lastSeen = r.Max(e => e.LogTime)
+                            })
+                            .OrderByDescending(r => r.count)
+                            .ThenByDescending(r => r.lastSeen)
+                            .Cast<object>()
+                            .ToList(),
+                        Events = ordered
+                            .Take(MaxFaultedEventsPerChargePoint)
+                            .Select(e => new
+                            {
+                                logTime = e.LogTime,
+                                connectorId = e.ConnectorId,
+                                info = e.Info,
+                                errorCode = e.ErrorCode,
+                                vendorErrorCode = e.VendorErrorCode,
+                                vendorId = e.VendorId,
+                                chargerTimestamp = e.ChargerTimestamp,
+                                // e.g. "errorCode 'EmergencyStop' => OtherError": what the charger really sent
+                                normalized = e.Normalized
+                            })
+                            .Cast<object>()
+                            .ToList()
+                    };
+                })
+                .OrderByDescending(cp => cp.StillFaultedConnectorIds.Count > 0)
+                .ThenByDescending(cp => cp.Count)
+                .ThenByDescending(cp => cp.LastSeen)
+                .ToList();
+        }
+
         /// <summary>
         /// Overview of every chargepoint that reported Status=Faulted in a StatusNotification during the
         /// last <paramref name="hours"/> hours (default 48, max 2160 = 3 months): how many Faulted notifications reached
         /// us, on which connectors, the reasons the charger gave (Info / ErrorCode / VendorErrorCode), and
-        /// whether a connector is still Faulted now (ConnectorStatus.LastStatus).
+        /// whether a connector is still Faulted now (ConnectorStatus.LastStatus). Emergency stops are
+        /// returned apart, under emergencyStop: the top-level totals and chargePoints exclude them.
         ///
         /// Needs DbMessageLog &gt; 1 on OCPP.Core.Server — at 1, StatusNotifications aren't written to MessageLog.
         /// </summary>
@@ -553,11 +675,11 @@ namespace OCPP.Core.Management.Controllers
                         parts.TryGetValue("VendorId", out var vendorId);
                         parts.TryGetValue("Timestamp", out var chargerTimestamp);
                         parts.TryGetValue("Normalized", out var normalized);
-                        return new
+                        var e = new FaultedEventRow
                         {
-                            r.ChargePointId,
-                            r.ConnectorId,
-                            r.LogTime,
+                            ChargePointId = r.ChargePointId,
+                            ConnectorId = r.ConnectorId,
+                            LogTime = r.LogTime,
                             Status = status,
                             Info = info,
                             ErrorCode = NullIfBlank(r.ErrorCode),
@@ -566,6 +688,8 @@ namespace OCPP.Core.Management.Controllers
                             ChargerTimestamp = chargerTimestamp,
                             Normalized = normalized,
                         };
+                        e.IsEmergencyStop = IsEmergencyStop(e);
+                        return e;
                     })
                     .Where(e => string.Equals(e.Status, "Faulted", StringComparison.OrdinalIgnoreCase))
                     .ToList();
@@ -587,58 +711,26 @@ namespace OCPP.Core.Management.Controllers
                     .GroupBy(c => c.ChargePointId, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Key, g => g.Select(c => c.ConnectorId).OrderBy(id => id).ToList(), StringComparer.OrdinalIgnoreCase);
 
-                var chargePoints = events
-                    .GroupBy(e => e.ChargePointId, StringComparer.OrdinalIgnoreCase)
-                    .Select(g =>
-                    {
-                        var ordered = g.OrderByDescending(e => e.LogTime).ToList();
-                        var latest = ordered[0];
-                        stillFaulted.TryGetValue(g.Key, out var faultedNow);
-                        names.TryGetValue(g.Key, out var name);
+                // A connector that is still Faulted belongs to the section of its latest Faulted event in the
+                // window: still faulted after an emergency stop = the button is probably still pressed. A
+                // connector with no event in the window counts as a fault (the more pressing section).
+                var latestIsEmergencyStop = events
+                    .Where(e => e.ConnectorId.HasValue)
+                    .GroupBy(e => (Cp: e.ChargePointId.ToLowerInvariant(), Conn: e.ConnectorId.Value))
+                    .ToDictionary(g => g.Key, g => g.OrderByDescending(e => e.LogTime).First().IsEmergencyStop);
 
-                        return new
-                        {
-                            chargePointId = latest.ChargePointId,
-                            name,
-                            count = ordered.Count,
-                            firstSeen = ordered[^1].LogTime,
-                            lastSeen = latest.LogTime,
-                            connectorIds = ordered.Where(e => e.ConnectorId.HasValue).Select(e => e.ConnectorId.Value).Distinct().OrderBy(id => id).ToList(),
-                            stillFaultedConnectorIds = faultedNow ?? new List<int>(),
-                            reasons = ordered
-                                .GroupBy(e => new { e.Info, e.ErrorCode, e.VendorErrorCode })
-                                .Select(r => new
-                                {
-                                    info = r.Key.Info,
-                                    errorCode = r.Key.ErrorCode,
-                                    vendorErrorCode = r.Key.VendorErrorCode,
-                                    count = r.Count(),
-                                    lastSeen = r.Max(e => e.LogTime)
-                                })
-                                .OrderByDescending(r => r.count)
-                                .ThenByDescending(r => r.lastSeen)
-                                .ToList(),
-                            events = ordered
-                                .Take(MaxFaultedEventsPerChargePoint)
-                                .Select(e => new
-                                {
-                                    logTime = e.LogTime,
-                                    connectorId = e.ConnectorId,
-                                    info = e.Info,
-                                    errorCode = e.ErrorCode,
-                                    vendorErrorCode = e.VendorErrorCode,
-                                    vendorId = e.VendorId,
-                                    chargerTimestamp = e.ChargerTimestamp,
-                                    // e.g. "errorCode 'EmergencyStop' => OtherError": what the charger really sent
-                                    normalized = e.Normalized
-                                })
-                                .ToList()
-                        };
-                    })
-                    .OrderByDescending(cp => cp.stillFaultedConnectorIds.Count > 0)
-                    .ThenByDescending(cp => cp.count)
-                    .ThenByDescending(cp => cp.lastSeen)
-                    .ToList();
+                List<int> StillFaultedFor(string chargePointId, bool emergencyStop)
+                {
+                    if (!stillFaulted.TryGetValue(chargePointId, out var ids))
+                        return new List<int>();
+                    var cp = chargePointId.ToLowerInvariant();
+                    return ids
+                        .Where(id => (latestIsEmergencyStop.TryGetValue((cp, id), out var isStop) && isStop) == emergencyStop)
+                        .ToList();
+                }
+
+                var faultPoints = BuildFaultedChargePoints(events.Where(e => !e.IsEmergencyStop), names, id => StillFaultedFor(id, false));
+                var stopPoints = BuildFaultedChargePoints(events.Where(e => e.IsEmergencyStop), names, id => StillFaultedFor(id, true));
 
                 return Ok(new
                 {
@@ -647,11 +739,21 @@ namespace OCPP.Core.Management.Controllers
                     {
                         hours,
                         since = sinceUtc,
-                        totalEvents = events.Count,
-                        chargePointCount = chargePoints.Count,
-                        stillFaultedCount = chargePoints.Count(cp => cp.stillFaultedConnectorIds.Count > 0),
+                        // Top-level totals and chargePoints cover faults other than emergency stops
+                        totalEvents = events.Count(e => !e.IsEmergencyStop),
+                        chargePointCount = faultPoints.Count,
+                        stillFaultedCount = faultPoints.Count(cp => cp.StillFaultedConnectorIds.Count > 0),
                         truncated,
-                        chargePoints
+                        chargePoints = faultPoints,
+                        // Emergency stops are a deliberate action, not equipment failure: reported apart so
+                        // they don't bury the faults that need a technician
+                        emergencyStop = new
+                        {
+                            totalEvents = events.Count(e => e.IsEmergencyStop),
+                            chargePointCount = stopPoints.Count,
+                            activeCount = stopPoints.Count(cp => cp.StillFaultedConnectorIds.Count > 0),
+                            chargePoints = stopPoints
+                        }
                     }
                 });
             }
