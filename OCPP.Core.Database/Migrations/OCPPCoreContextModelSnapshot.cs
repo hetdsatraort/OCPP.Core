@@ -1619,6 +1619,8 @@ namespace OCPP.Core.Database.Migrations
 
                     b.HasIndex(new[] { "LogTime" }, "IX_MessageLog_ChargePointId");
 
+                    b.HasIndex(new[] { "ChargePointId", "ConnectorId", "LogTime" }, "IX_MessageLog_ChargePointId_ConnectorId_LogTime");
+
                     b.ToTable("MessageLog", (string)null);
                 });
 
