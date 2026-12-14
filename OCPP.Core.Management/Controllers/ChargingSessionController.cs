@@ -2294,6 +2294,7 @@ namespace OCPP.Core.Management.Controllers
                 var orphanTransactionsStopped = new List<string>();
                 var orphanSessionsClosed = new List<string>();
                 var zeroEnergySessionsClosed = new List<string>();
+                var noMeterSessionsClosed = new List<string>();
 
                 if (_config.GetValue<string>("SLMBFFlag", "1") == "1")
                 {
@@ -2667,6 +2668,208 @@ namespace OCPP.Core.Management.Controllers
 
                     // Check 3 closes are saved with their wallet entries (WalletLedger.PostAsync)
 
+                    // Check 5: Active sessions whose charger has sent no meter value for NoMeterAutoStopMinutes.
+                    // Silence alone doesn't prove the session is dead (the car may have paused, or the charger may
+                    // be charging offline and will send its readings later), so the charger is asked to stop first.
+                    // Only if it can't be reached or doesn't know the transaction is the transaction closed in the
+                    // DB with the last known reading. Either way the session is closed and billed for the energy we
+                    // saw, so the user and the gun are freed in the app. A late StopTransaction still updates the
+                    // transaction record, but the session is not re-billed. 0 turns this check off.
+                    int noMeterMinutes = _config.GetValue<int>("SessionLimits:NoMeterAutoStopMinutes", 60);
+                    if (noMeterMinutes > 0)
+                    {
+                        var noMeterCutoff = DateTime.UtcNow.AddMinutes(-noMeterMinutes);
+                        var candidatesForNoMeterCheck = activeSessions
+                            .Where(s => s.TransactionId.HasValue
+                                        && s.StartTime <= noMeterCutoff
+                                        && !autoStoppedSessions.Contains(s.RecId)
+                                        && !orphanSessionsClosed.Contains(s.RecId)
+                                        && !zeroEnergySessionsClosed.Contains(s.RecId))
+                            .ToList();
+
+                        foreach (var session in candidatesForNoMeterCheck)
+                        {
+                            try
+                            {
+                                if (!transactionsDict.TryGetValue(session.TransactionId.Value, out var transaction))
+                                    continue;
+
+                                // Only sessions whose OCPP transaction is still open (check 2 handles the rest)
+                                if (transaction.StopTime.HasValue)
+                                    continue;
+
+                                if (!stationsDict.TryGetValue(session.ChargingStationID, out var chargingStation))
+                                    continue;
+
+                                if (!gunsDict.TryGetValue(session.ChargingGunId, out var chargingGun))
+                                    continue;
+
+                                int connectorId = Convert.ToInt32(chargingGun.ConnectorId);
+                                connectorStatusesDict.TryGetValue($"{chargingStation.ChargingPointId}_{connectorId}", out var connectorStatus);
+
+                                // A connector reading from before this transaction started says nothing about it
+                                bool meterIsFromThisTxn = connectorStatus?.LastMeterTime != null
+                                                          && connectorStatus.LastMeterTime.Value >= transaction.StartTime;
+                                DateTime lastSignal = meterIsFromThisTxn ? connectorStatus.LastMeterTime.Value : transaction.StartTime;
+                                if (lastSignal > noMeterCutoff)
+                                    continue;
+
+                                double? lastKnownMeter = meterIsFromThisTxn ? connectorStatus.LastMeter : null;
+                                double silentMinutes = (DateTime.UtcNow - lastSignal).TotalMinutes;
+
+                                // `session` is from the snapshot taken at the start of this run — re-read it, the
+                                // user may have ended (and paid for) it since.
+                                if (await GetLiveSessionBillingStateAsync(session.RecId) == LiveSessionBillingState.Closed)
+                                    continue;
+
+                                double endMeter;
+                                string stopReason;
+                                string stopReasonDetail;
+
+                                var supersededBy = await FindSupersedingTransaction(transaction);
+                                if (supersededBy != null)
+                                {
+                                    // A newer transaction runs on this connector: close this one in the DB only;
+                                    // sending a stop would hit the running transaction.
+                                    MarkTransactionStaleClosed(transaction, supersededBy.MeterStart, TransactionStopReasons.StaleSuperseded);
+                                    endMeter = transaction.MeterStop ?? transaction.MeterStart;
+                                    stopReason = SessionStopReasons.SystemClosed;
+                                    stopReasonDetail = $"No meter updates for {silentMinutes:F0} min; a newer transaction ({supersededBy.TransactionId}) runs on this connector.";
+                                }
+                                else
+                                {
+                                    var ocppResult = await CallOCPPStopTransaction(chargingStation.ChargingPointId, connectorId, transaction.TransactionId);
+
+                                    if (ocppResult.Success)
+                                    {
+                                        // The charger's own StopTransaction will record its final reading on the
+                                        // transaction; the session is billed on the last reading we received.
+                                        endMeter = lastKnownMeter.HasValue && lastKnownMeter.Value >= transaction.MeterStart
+                                            ? lastKnownMeter.Value
+                                            : transaction.MeterStart;
+                                        stopReason = SessionStopReasons.SystemClosed;
+                                        stopReasonDetail = $"No meter updates for {silentMinutes:F0} min; stopped at the charger.";
+                                    }
+                                    else if (ocppResult.Status == "Offline"
+                                             || ocppResult.Status == "NoOpenTransaction"
+                                             || ocppResult.Status == "Rejected"
+                                             || ocppResult.Status == "Superseded"
+                                             || (ocppResult.Status == "Timeout" && silentMinutes >= noMeterMinutes + staleCloseMinutes))
+                                    {
+                                        // The charger is offline, doesn't know the transaction, or keeps refusing or
+                                        // timing out: it will never close it for us.
+                                        MarkTransactionStaleClosed(transaction, lastKnownMeter, TransactionStopReasons.StaleAutoClosed);
+                                        endMeter = transaction.MeterStop ?? transaction.MeterStart;
+                                        if (ocppResult.Status == "Offline")
+                                        {
+                                            stopReason = SessionStopReasons.ChargerDisconnected;
+                                            stopReasonDetail = $"Charger offline with no meter updates for {silentMinutes:F0} min; closed with the last known reading.";
+                                        }
+                                        else
+                                        {
+                                            stopReason = SessionStopReasons.SystemClosed;
+                                            stopReasonDetail = $"No meter updates for {silentMinutes:F0} min and the charger did not stop it ({ocppResult.Status}); closed with the last known reading.";
+                                        }
+                                        _logger.LogWarning("Closed silent OCPP transaction {TransactionId} of session {SessionId} in DB after {Minutes:F0} min without meter updates: {Message}",
+                                            transaction.TransactionId, session.RecId, silentMinutes, ocppResult.Message);
+                                    }
+                                    else
+                                    {
+                                        // Charger slow to answer, or an error on our side (e.g. OCPP server
+                                        // unreachable): don't close a transaction that may still be running.
+                                        _logger.LogWarning("No-meter stop of session {SessionId} (OCPP Txn {TransactionId}) failed: {Message}; will retry",
+                                            session.RecId, transaction.TransactionId, ocppResult.Message);
+                                        continue;
+                                    }
+                                }
+
+                                // The stop can wait up to 60s on the charger: check again right before billing
+                                var liveState = await GetLiveSessionBillingStateAsync(session.RecId);
+                                if (liveState == LiveSessionBillingState.Closed)
+                                {
+                                    _logger.LogInformation("No-meter close: session {SessionId} was ended meanwhile — not closing it here", session.RecId);
+                                    await _dbContext.SaveChangesAsync(); // keep the transaction close above
+                                    continue;
+                                }
+
+                                _logger.LogWarning("Session {SessionId} (OCPP Txn {TransactionId}) had no meter updates for {Minutes:F0} min. Auto-closing: {Detail}",
+                                    session.RecId, transaction.TransactionId, silentMinutes, stopReasonDetail);
+
+                                session.EndTime = DateTime.UtcNow;
+                                session.UpdatedOn = DateTime.UtcNow;
+
+                                if (liveState == LiveSessionBillingState.OpenAlreadyBilled)
+                                {
+                                    // Open but already charged: close it without a second debit
+                                    session.StopReason = SessionStopReasons.SystemClosed;
+                                    session.StopReasonDetail = "Already billed; closed without a second charge.";
+                                    await _dbContext.SaveChangesAsync();
+                                    noMeterSessionsClosed.Add(session.RecId);
+                                    continue;
+                                }
+
+                                session.StopReason = stopReason;
+                                session.StopReasonDetail = stopReasonDetail;
+
+                                double startMeter = transaction.MeterStart;
+                                double energyConsumed = Math.Max(0, endMeter - startMeter);
+                                session.EndMeterReading = endMeter.ToString("F2");
+                                session.EnergyTransmitted = energyConsumed.ToString("F2");
+                                decimal totalFee = 0;
+                                double tariffValue = 0;
+                                if (double.TryParse(session.ChargingTariff, out tariffValue) && tariffValue > 0)
+                                {
+                                    totalFee = (decimal)(energyConsumed * tariffValue * 1.18);
+                                    session.ChargingTotalFee = totalFee.ToString("F2");
+                                }
+
+                                // Same OCPP transaction already billed on another session — close this one at ₹0
+                                string billedDuplicateOf = await FindSessionAlreadyBilledForTransactionAsync(session, billedTxnsThisRun);
+                                if (billedDuplicateOf != null)
+                                {
+                                    _logger.LogWarning("No-meter close: session {SessionId} shares OCPP transaction {TransactionId} with already-billed session {BilledSessionId}. Closing without charge.",
+                                        session.RecId, session.TransactionId, billedDuplicateOf);
+                                    totalFee = 0;
+                                    energyConsumed = 0;
+                                    session.EnergyTransmitted = "0.00";
+                                    session.ChargingTotalFee = "0.00";
+                                    session.StopReason = SessionStopReasons.SystemClosed;
+                                    session.StopReasonDetail = $"Duplicate of session {billedDuplicateOf} (OCPP transaction {session.TransactionId}); not billed.";
+                                }
+                                else if (totalFee > 0)
+                                {
+                                    billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
+                                }
+
+                                // Posted against the user's CURRENT balance under the wallet lock, saved together
+                                // with the session close (and the transaction close above)
+                                var walletTx = await WalletLedger.PostAsync(_dbContext, session.UserId, -totalFee,
+                                    new Database.EVCDTO.WalletTransactionLog
+                                    {
+                                        TransactionType = "Debit",
+                                        ChargingSessionId = session.RecId,
+                                        AdditionalInfo1 = $"Session auto-closed - no meter updates for {silentMinutes:F0} min at {chargingStation.ChargingPointId} (OCPP Txn: {session.TransactionId})",
+                                        AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{tariffValue}/kWh = ₹{totalFee:F2}",
+                                        AdditionalInfo3 = $"Meter: {startMeter:F3} → {endMeter:F3} kWh (last known reading)"
+                                    });
+
+                                if (decimal.TryParse(walletTx.CurrentCreditBalance, out var newBalance) && newBalance < 0)
+                                    _logger.LogWarning("No-meter close of session {SessionId} - balance went negative. Previous: ₹{Previous}, Fee: ₹{Fee:F2}, New: ₹{New:F2}",
+                                        session.RecId, walletTx.PreviousCreditBalance, totalFee, newBalance);
+
+                                noMeterSessionsClosed.Add(session.RecId);
+
+                                // Closed and billed above: tray item + session summary email (never throws)
+                                await _notifications.NotifySessionCompletedAsync(session.RecId);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Error auto-closing no-meter session {SessionId}", session.RecId);
+                                await DiscardSessionChangesAsync(session);
+                            }
+                        }
+                    }
+
                     // Check 4: Transactions that are active that do not have a session linked to them.
                     // Grace period: StartChargingSession polls up to ~60s for the new transaction before it
                     // creates and links the session, so a brand-new transaction must not be treated as orphan.
@@ -2770,7 +2973,7 @@ namespace OCPP.Core.Management.Controllers
                 return Ok(new ChargingSessionResponseDto
                 {
                     Success = true,
-                    Message = $"Checked {activeSessions.Count} active sessions. Found {violatedSessions.Count} with limit violations. Auto-stopped {autoStoppedSessions.Count} sessions. Stopped {orphanTransactionsStopped.Count} orphan OCPP transactions. Closed {orphanSessionsClosed.Count} orphan active sessions. Closed {zeroEnergySessionsClosed.Count} zero-energy sessions.",
+                    Message = $"Checked {activeSessions.Count} active sessions. Found {violatedSessions.Count} with limit violations. Auto-stopped {autoStoppedSessions.Count} sessions. Stopped {orphanTransactionsStopped.Count} orphan OCPP transactions. Closed {orphanSessionsClosed.Count} orphan active sessions. Closed {zeroEnergySessionsClosed.Count} zero-energy sessions. Closed {noMeterSessionsClosed.Count} sessions with no meter updates.",
                     Data = new
                     {
                         TotalActiveSessions = activeSessions.Count,
@@ -2779,6 +2982,7 @@ namespace OCPP.Core.Management.Controllers
                         OrphanTransactionsStopped = orphanTransactionsStopped,
                         OrphanSessionsClosed = orphanSessionsClosed,
                         ZeroEnergySessionsClosed = zeroEnergySessionsClosed,
+                        NoMeterSessionsClosed = noMeterSessionsClosed,
                         CheckedAt = DateTime.UtcNow
                     }
                 });
