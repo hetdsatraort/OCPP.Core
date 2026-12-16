@@ -20,6 +20,12 @@ namespace OCPP.Core.Management.Models.ChargingSession
         public double? CostLimit { get; set; }  // Currency units
         public int? TimeLimit { get; set; }  // Minutes
         public double? BatteryIncreaseLimit { get; set; }  // Percentage (0-100)
+
+        // Autocharge: link the car plugged into this connector (its MAC as reported by the charger) to
+        // this vehicle, so it starts charging by itself next time. VehicleId: the user's vehicle; when
+        // empty, their default (or only) vehicle.
+        public bool? EnableAutocharge { get; set; }
+        public string VehicleId { get; set; }
     }
 
     public class EndChargingSessionRequestDto
@@ -76,6 +82,9 @@ namespace OCPP.Core.Management.Models.ChargingSession
         public int? TimeLimit { get; set; }  // Minutes
         public double? BatteryIncreaseLimit { get; set; }  // Percentage (0-100)
         public string UserId { get; set; } = string.Empty;
+
+        /// <summary>"App" or "Autocharge" (started by the charger from the plugged-in car)</summary>
+        public string StartSource { get; set; } = OCPP.Core.Database.Autocharge.StartSourceApp;
 
         /// <summary>Why the session ended (null while active). See SessionStopReasonMapper.</summary>
         public OCPP.Core.Management.Services.SessionStopReasonDto StopReason { get; set; }

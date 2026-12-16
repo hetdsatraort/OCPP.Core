@@ -48,7 +48,13 @@ namespace OCPP.Core.Server
                 string idTag = CleanChargeTagId(startTransactionRequest.IdTag, Logger);
                 connectorId = startTransactionRequest.ConnectorId;
 
-                startTransactionResponse.IdTagInfo = InternalAuthorize(idTag, ocppMiddleware, connectorId, AuthAction.StartTransaction, string.Empty, string.Empty, denyConcurrentTx);
+                // Autocharge: some chargers skip Authorize and send the car's MAC only here
+                if (Autocharge.IsAutochargeIdTag(idTag))
+                {
+                    RememberConnectorVehicleId(connectorId, idTag);
+                }
+
+                startTransactionResponse.IdTagInfo = InternalAuthorize(idTag, ocppMiddleware, connectorId, AuthAction.StartTransaction, string.Empty, string.Empty, denyConcurrentTx, out AutochargeAuthorization autocharge);
 
                 if (connectorId > 0)
                 {
@@ -83,6 +89,23 @@ namespace OCPP.Core.Server
                     {
                         Logger.LogError(exp, "StartTransaction => Exception writing transaction: chargepoint={0} / tag={1}", ChargePointStatus?.Id, idTag);
                         errorCode = ErrorCodes.InternalError;
+                    }
+
+                    // Autocharge: no app request will create the user's session for this transaction
+                    if (errorCode == null && autocharge?.Accepted == true && startTransactionResponse.TransactionId > 0)
+                    {
+                        try
+                        {
+                            Transaction started = DbContext.Find<Transaction>(startTransactionResponse.TransactionId);
+                            CreateAutochargeSession(autocharge, started);
+                        }
+                        catch (Exception exp)
+                        {
+                            // The transaction runs unbilled: refuse it so the charger stops instead
+                            Logger.LogError(exp, "StartTransaction => Autocharge: exception creating the session for TransactionId={0} (chargepoint={1} / tag={2}) => Invalid",
+                                startTransactionResponse.TransactionId, ChargePointStatus?.Id, idTag);
+                            startTransactionResponse.IdTagInfo.Status = IdTagInfoStatus.Invalid;
+                        }
                     }
                 }
 

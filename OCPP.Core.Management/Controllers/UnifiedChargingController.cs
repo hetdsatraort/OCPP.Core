@@ -632,7 +632,9 @@ namespace OCPP.Core.Management.Controllers
                         EnergyLimit = request.EnergyLimit,
                         CostLimit = request.CostLimit,
                         TimeLimit = request.TimeLimit,
-                        BatteryIncreaseLimit = request.BatteryIncreaseLimit
+                        BatteryIncreaseLimit = request.BatteryIncreaseLimit,
+                        EnableAutocharge = request.EnableAutocharge,
+                        VehicleId = request.VehicleId
                     });
 
                     var (_, value) = ExtractResult(result);
@@ -1566,6 +1568,7 @@ namespace OCPP.Core.Management.Controllers
                 ChargePointId = GetString(sessionJson, "ChargingStationName"),
                 ConnectorNumber = GetString(GetObj(sessionJson, "ChargingGun"), "ConnectorId"),
                 BatteryStateOfCharge = MapBatterySoc(GetObj(json, "BatteryStateOfCharge")),
+                StartSource = GetString(sessionJson, "StartSource"),
                 Raw = data
             };
         }
@@ -1648,6 +1651,7 @@ namespace OCPP.Core.Management.Controllers
                 ChargePointId = GetString(sessionJson, "ChargingStationName"),
                 ConnectorNumber = GetString(GetObj(sessionJson, "ChargingGun"), "ConnectorId"),
                 StopReason =GetObj(sessionJson, "StopReason").ValueKind == JsonValueKind.Object ? (object)GetObj(sessionJson, "StopReason") : null,
+                StartSource = GetString(sessionJson, "StartSource"),
                 EnergyLimit = energyLimit,
                 CostLimit = costLimit,
                 TimeLimit = timeLimit,
@@ -1731,6 +1735,7 @@ namespace OCPP.Core.Management.Controllers
                 // ChargingSessionDto.ChargingStationName carries the station's ChargingPointId
                 ChargePointId = GetString(s, "ChargingStationName"),
                 ConnectorNumber = GetString(gunJson, "ConnectorId"),
+                StartSource = GetString(s, "StartSource"),
                 EnergyLimit = energyLimit,
                 CostLimit = costLimit,
                 TimeLimit = timeLimit,

@@ -33,6 +33,13 @@ namespace OCPP.Core.Database
         public double? LastMeter { get; set; }
         public DateTime? LastMeterTime { get; set; }
         public int Active { get; set; }
+
+        // Autocharge: last "VID:<mac>" the charger presented for the car plugged into this connector
+        // (normalized MAC), cleared when the connector becomes Available again. Used to link the car
+        // to the user who then starts a session on this connector from the app.
+        public string LastVehicleId { get; set; }
+        public DateTime? LastVehicleIdTime { get; set; }
+
         public virtual ChargePoint ChargePoint { get; set; }
 
         public override string ToString()

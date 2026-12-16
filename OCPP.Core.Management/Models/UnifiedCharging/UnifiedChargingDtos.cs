@@ -167,6 +167,8 @@ namespace OCPP.Core.Management.Models.UnifiedCharging
         public string PowerSource { get; set; }
         /// <summary>Why the session ended (SessionStopReasonDto shape); null while active.</summary>
         public object StopReason { get; set; }
+        /// <summary>Local: "App" or "Autocharge" (started by the charger from the plugged-in car). Partner: null.</summary>
+        public string StartSource { get; set; }
 
         // Limits
         public double? EnergyLimit { get; set; }
@@ -228,6 +230,11 @@ namespace OCPP.Core.Management.Models.UnifiedCharging
         public double? CostLimit { get; set; }
         public int? TimeLimit { get; set; }
         public double? BatteryIncreaseLimit { get; set; }
+
+        /// <summary>Local only: link the plugged-in car's MAC to the vehicle (Autocharge). Result in Raw.Autocharge.</summary>
+        public bool? EnableAutocharge { get; set; }
+        /// <summary>Local only: vehicle for EnableAutocharge; empty = the user's default (or only) vehicle.</summary>
+        public string VehicleId { get; set; }
     }
 
     public class UnifiedStopSessionRequestDto

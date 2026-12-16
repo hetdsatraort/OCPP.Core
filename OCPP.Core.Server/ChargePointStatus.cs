@@ -97,6 +97,22 @@ namespace OCPP.Core.Server
         public ConnectorStatusEnum Status { get; set; }
 
         /// <summary>
+        /// Protocol status as the charger reported it (e.g. "Preparing"), before it is folded into
+        /// <see cref="Status"/>. OCPP 1.6 Authorize carries no connector id: Autocharge uses this to
+        /// tell which connector a "VID:" tag came from (the one a car was just plugged into).
+        /// </summary>
+        [JsonIgnore]
+        public string RawStatus { get; set; }
+
+        /// <summary>
+        /// MAC of the car whose Autocharge transaction ended on this connector, until the connector is
+        /// Available (car unplugged). A charger re-sending "VID:" while the car is still plugged in must
+        /// not start a new session the user just stopped.
+        /// </summary>
+        [JsonIgnore]
+        public string AutochargeStoppedMac { get; set; }
+
+        /// <summary>
         /// Current charge rate in kW
         /// </summary>
         public double? ChargeRateKW { get; set; }

@@ -471,7 +471,8 @@ namespace OCPP.Core.Management.Controllers
                     EnergyLimit = request.EnergyLimit,
                     CostLimit = request.CostLimit,
                     TimeLimit = request.TimeLimit,
-                    BatteryIncreaseLimit = request.BatteryIncreaseLimit
+                    BatteryIncreaseLimit = request.BatteryIncreaseLimit,
+                    StartSource = Database.Autocharge.StartSourceApp
                 };
 
                 _dbContext.ChargingSessions.Add(session);
@@ -522,6 +523,14 @@ namespace OCPP.Core.Management.Controllers
 
                 _logger.LogInformation($"Charging session started: {session.RecId} (Transaction: {transactionId}) for user {userId} at station {request.ChargingStationId}");
 
+                // Autocharge: link the car on this connector to the user's vehicle. Never fails the start.
+                AutochargeLinker.LinkResult autochargeResult = null;
+                if (request.EnableAutocharge == true)
+                {
+                    autochargeResult = await TryEnableAutochargeAsync(userId, request.VehicleId, session,
+                        chargePoint.ChargePointId, request.ConnectorId, startTime);
+                }
+
                 return Ok(new ChargingSessionResponseDto
                 {
                     Success = true,
@@ -529,6 +538,11 @@ namespace OCPP.Core.Management.Controllers
                     Data = new
                     {
                         Session = await MapToChargingSessionDto(session),
+                        Autocharge = autochargeResult == null ? null : new
+                        {
+                            Linked = autochargeResult.Success,
+                            autochargeResult.Message
+                        },
                         TransactionId = transactionId,
                         MeterStart = meterStart,
                         MeterSource = meterSource,
@@ -561,6 +575,60 @@ namespace OCPP.Core.Management.Controllers
                     Success = false,
                     Message = "An error occurred while starting the charging session"
                 });
+            }
+        }
+
+        /// <summary>
+        /// Autocharge learning: links the MAC the charger reported for the car on this connector to the
+        /// user's vehicle (the chosen one, else their default or only vehicle).
+        /// </summary>
+        private async Task<AutochargeLinker.LinkResult> TryEnableAutochargeAsync(string userId, string vehicleId,
+            Database.EVCDTO.ChargingSession session, string chargePointId, int connectorId, DateTime transactionStartUtc)
+        {
+            try
+            {
+                var vehicles = await _dbContext.UserVehicles
+                    .Where(v => v.UserId == userId && v.Active == 1)
+                    .ToListAsync();
+                var vehicle = !string.IsNullOrEmpty(vehicleId)
+                    ? vehicles.FirstOrDefault(v => v.RecId == vehicleId)
+                    : vehicles.FirstOrDefault(v => v.DefaultConfig == 1) ?? (vehicles.Count == 1 ? vehicles[0] : null);
+                if (vehicle == null)
+                {
+                    return new AutochargeLinker.LinkResult(false, string.IsNullOrEmpty(vehicleId)
+                        ? "Add your vehicle (or choose a default one) to set up Autocharge."
+                        : "Vehicle not found.");
+                }
+
+                // The charger sends the MAC when the car is plugged in, shortly before the app start.
+                // The OCPP server clears it when the connector is free again; the window guards against a
+                // missed Available leaving an earlier car's MAC behind.
+                int windowMinutes = _config.GetValue<int>("Autocharge:LinkWindowMinutes", 15);
+                string mac = await AutochargeLinker.ReadConnectorMacAsync(_dbContext, chargePointId, connectorId,
+                    transactionStartUtc.AddMinutes(-windowMinutes));
+                if (mac == null)
+                {
+                    _logger.LogInformation("Autocharge: no vehicle MAC reported on {ChargePointId}/{ConnectorId} for session {SessionId}",
+                        chargePointId, connectorId, session.RecId);
+                    return new AutochargeLinker.LinkResult(false,
+                        "Your car didn't share its vehicle ID with this charger, so Autocharge can't be set up here. Not every car and charger supports it.");
+                }
+
+                var result = await AutochargeLinker.LinkAsync(_dbContext, _config, vehicle, mac);
+                if (result.Success)
+                {
+                    session.VehicleId ??= vehicle.RecId;
+                    await _dbContext.SaveChangesAsync();
+                }
+
+                _logger.LogInformation("Autocharge: link MAC {Mac} to vehicle {VehicleId} of user {UserId} (session {SessionId}) => {Success}: {Message}",
+                    mac, vehicle.RecId, userId, session.RecId, result.Success, result.Message);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Autocharge: error linking vehicle for user {UserId} (session {SessionId})", userId, session.RecId);
+                return new AutochargeLinker.LinkResult(false, "Autocharge couldn't be set up right now. Please try again on your next charge.");
             }
         }
 
@@ -3244,6 +3312,7 @@ namespace OCPP.Core.Management.Controllers
                 TimeLimit = session.TimeLimit,
                 BatteryIncreaseLimit = session.BatteryIncreaseLimit,
                 UserId = session.UserId,
+                StartSource = session.StartSource ?? Database.Autocharge.StartSourceApp,
                 // Recorded reason only; the details endpoint adds the wallet fallback for legacy rows
                 StopReason = SessionStopReasonMapper.ForChargingSession(session)
             };
@@ -3336,6 +3405,7 @@ namespace OCPP.Core.Management.Controllers
                 TimeLimit = session.TimeLimit,
                 BatteryIncreaseLimit = session.BatteryIncreaseLimit,
                 UserId = session.UserId,
+                StartSource = session.StartSource ?? Database.Autocharge.StartSourceApp,
                 // Recorded reason only; the details endpoint adds the wallet fallback for legacy rows
                 StopReason = SessionStopReasonMapper.ForChargingSession(session)
             };

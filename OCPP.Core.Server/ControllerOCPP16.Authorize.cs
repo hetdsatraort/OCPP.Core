@@ -42,6 +42,13 @@ namespace OCPP.Core.Server
                 Logger.LogTrace("Authorize => Message deserialized");
                 idTag = CleanChargeTagId(authorizeRequest.IdTag, Logger);
 
+                // Autocharge: note which connector the car is on, whether or not it is linked yet,
+                // so the user starting there from the app can link it
+                if (Autocharge.IsAutochargeIdTag(idTag))
+                {
+                    RememberConnectorVehicleId(ResolveConnectorForVehicleId(), idTag);
+                }
+
                 authorizeResponse.IdTagInfo = InternalAuthorize(idTag, ocppMiddleware, 0, AuthAction.Authorize, string.Empty, string.Empty, false);
 
                 msgOut.JsonPayload = JsonConvert.SerializeObject(authorizeResponse);
@@ -65,6 +72,13 @@ namespace OCPP.Core.Server
         /// </summary>
         internal IdTagInfo InternalAuthorize(string idTag, OCPPMiddleware ocppMiddleware, int connectorId, AuthAction authAction, string transactionUid, string transactionStartId, bool denyConcurrentTx)
         {
+            return InternalAuthorize(idTag, ocppMiddleware, connectorId, authAction, transactionUid, transactionStartId, denyConcurrentTx, out _);
+        }
+
+        /// <param name="autocharge">Set when the tag was checked as an Autocharge vehicle MAC ("VID:..."), else null</param>
+        internal IdTagInfo InternalAuthorize(string idTag, OCPPMiddleware ocppMiddleware, int connectorId, AuthAction authAction, string transactionUid, string transactionStartId, bool denyConcurrentTx, out AutochargeAuthorization autocharge)
+        {
+            autocharge = null;
             IdTagInfo idTagInfo = new IdTagInfo();
             idTagInfo.ParentIdTag = string.Empty;
             idTagInfo.ExpiryDate = MaxExpiryDate;
@@ -129,6 +143,24 @@ namespace OCPP.Core.Server
                                 }
                             }
                         }
+                    }
+                    else if (Autocharge.IsAutochargeIdTag(idTag) &&
+                             (authAction == AuthAction.Authorize || authAction == AuthAction.StartTransaction))
+                    {
+                        // Not an RFID tag: the car's MAC. Stops need no check here: the start tag may always stop.
+                        // Anything but Accepted is answered Invalid, so the charger still waits for an app start.
+                        autocharge = AuthorizeAutocharge(idTag, connectorId);
+                        idTagInfo.Status = autocharge.Accepted ? IdTagInfoStatus.Accepted : IdTagInfoStatus.Invalid;
+
+                        if (autocharge.Accepted && denyConcurrentTx &&
+                            DbContext.Transactions.Any(t => !t.StopTime.HasValue && t.StartTagId == idTag))
+                        {
+                            idTagInfo.Status = IdTagInfoStatus.ConcurrentTx;
+                        }
+
+                        Logger.LogInformation("InternalAuthorize => Autocharge : Action={0}, Tag='{1}', Vehicle={2}, User={3} => Status: {4}{5}",
+                            authAction, idTag, autocharge.Vehicle?.RecId, autocharge.User?.RecId, idTagInfo.Status,
+                            autocharge.Reason != null ? $" ({autocharge.Reason})" : "");
                     }
                     else
                     {

@@ -889,8 +889,9 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
-                // Soft delete
+                // Soft delete. A deleted vehicle must not keep starting sessions by Autocharge.
                 vehicle.Active = 0;
+                AutochargeLinker.Unlink(vehicle);
                 vehicle.UpdatedOn = DateTime.UtcNow;
                 await _dbContext.SaveChangesAsync();
 
@@ -976,6 +977,141 @@ namespace OCPP.Core.Management.Controllers
                     Success = false,
                     Message = "An error occurred while setting default vehicle"
                 });
+            }
+        }
+
+        /// <summary>
+        /// Pause or resume Autocharge on one of the current user's linked vehicles
+        /// </summary>
+        [HttpPut("user-vehicle-autocharge/{vehicleId}")]
+        [Authorize]
+        public async Task<IActionResult> SetVehicleAutocharge(string vehicleId, [FromBody] VehicleAutochargeToggleDto request)
+        {
+            try
+            {
+                var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                if (string.IsNullOrEmpty(userId))
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Invalid token" });
+
+                var vehicle = await _dbContext.UserVehicles
+                    .FirstOrDefaultAsync(v => v.RecId == vehicleId && v.UserId == userId && v.Active == 1);
+                if (vehicle == null)
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Vehicle not found" });
+
+                if (string.IsNullOrEmpty(vehicle.AutochargeMac))
+                {
+                    return Ok(new UserVehicleResponseDto
+                    {
+                        Success = false,
+                        Message = "Autocharge isn't set up for this vehicle yet. Start a charge from the app with \"Enable Autocharge\" ticked."
+                    });
+                }
+
+                vehicle.AutochargeEnabled = request?.Enabled == true ? 1 : 0;
+                vehicle.UpdatedOn = DateTime.UtcNow;
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("Autocharge {State} for vehicle {VehicleId} by user {UserId}",
+                    vehicle.AutochargeEnabled == 1 ? "resumed" : "paused", vehicleId, userId);
+
+                return Ok(new UserVehicleResponseDto
+                {
+                    Success = true,
+                    Message = vehicle.AutochargeEnabled == 1 ? "Autocharge turned on" : "Autocharge paused",
+                    Vehicle = MapToUserVehicleDto(vehicle)
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error changing Autocharge for vehicle {VehicleId}", vehicleId);
+                return Ok(new UserVehicleResponseDto { Success = false, Message = "An error occurred while updating Autocharge" });
+            }
+        }
+
+        /// <summary>
+        /// Remove the Autocharge link from one of the current user's vehicles
+        /// </summary>
+        [HttpDelete("user-vehicle-autocharge/{vehicleId}")]
+        [Authorize]
+        public async Task<IActionResult> RemoveVehicleAutocharge(string vehicleId)
+        {
+            try
+            {
+                var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                if (string.IsNullOrEmpty(userId))
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Invalid token" });
+
+                var vehicle = await _dbContext.UserVehicles
+                    .FirstOrDefaultAsync(v => v.RecId == vehicleId && v.UserId == userId && v.Active == 1);
+                if (vehicle == null)
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Vehicle not found" });
+
+                AutochargeLinker.Unlink(vehicle);
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("Autocharge removed from vehicle {VehicleId} by user {UserId}", vehicleId, userId);
+
+                return Ok(new UserVehicleResponseDto
+                {
+                    Success = true,
+                    Message = "Autocharge removed from this vehicle",
+                    Vehicle = MapToUserVehicleDto(vehicle)
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error removing Autocharge from vehicle {VehicleId}", vehicleId);
+                return Ok(new UserVehicleResponseDto { Success = false, Message = "An error occurred while removing Autocharge" });
+            }
+        }
+
+        /// <summary>
+        /// Admin: set (or clear, with an empty Mac) the Autocharge MAC of any user's vehicle
+        /// </summary>
+        [HttpPut("admin-vehicle-autocharge")]
+        [Authorize(Policy = "AdminOnly")]
+        public async Task<IActionResult> AdminSetVehicleAutocharge([FromBody] AdminVehicleAutochargeDto request)
+        {
+            try
+            {
+                if (!ModelState.IsValid)
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Invalid request data" });
+
+                var vehicle = await _dbContext.UserVehicles
+                    .FirstOrDefaultAsync(v => v.RecId == request.VehicleId && v.Active == 1);
+                if (vehicle == null)
+                    return Ok(new UserVehicleResponseDto { Success = false, Message = "Vehicle not found" });
+
+                string admin = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                string message;
+                if (string.IsNullOrWhiteSpace(request.Mac))
+                {
+                    AutochargeLinker.Unlink(vehicle);
+                    message = "Autocharge removed from this vehicle";
+                }
+                else
+                {
+                    var result = await AutochargeLinker.LinkAsync(_dbContext, _configuration, vehicle, request.Mac);
+                    if (!result.Success)
+                        return Ok(new UserVehicleResponseDto { Success = false, Message = result.Message });
+
+                    vehicle.AutochargeEnabled = request.Enabled ? 1 : 0;
+                    message = request.Enabled ? "Autocharge set up for this vehicle" : "Autocharge linked but paused";
+                }
+
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("Admin {Admin} set Autocharge of vehicle {VehicleId} (user {UserId}) to MAC={Mac} Enabled={Enabled}",
+                    admin, vehicle.RecId, vehicle.UserId, vehicle.AutochargeMac ?? "(none)", vehicle.AutochargeEnabled);
+
+                var dto = MapToUserVehicleDto(vehicle);
+                dto.AutochargeMac = vehicle.AutochargeMac;
+                return Ok(new UserVehicleResponseDto { Success = true, Message = message, Vehicle = dto });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error setting Autocharge for vehicle {VehicleId}", request?.VehicleId);
+                return Ok(new UserVehicleResponseDto { Success = false, Message = "An error occurred while updating Autocharge" });
             }
         }
 
@@ -1089,13 +1225,18 @@ namespace OCPP.Core.Management.Controllers
                     .Where(v => v.UserId == userId && v.Active == 1)
                     .ToListAsync();
 
+                // Admin view: full Autocharge MAC (users only see it masked)
+                var vehicleDtos = await MapToUserVehicleDtosWithDetailsAsync(vehicles);
+                foreach (var dto in vehicleDtos)
+                    dto.AutochargeMac = vehicles.First(v => v.RecId == dto.RecId).AutochargeMac;
+
                 return Ok(new UserDetailsResponseDto
                 {
                     Success = true,
                     Message = "User details retrieved successfully",
                     User = MapToUserDto(user),
                     Wallet = wallet,
-                    Vehicles = await MapToUserVehicleDtosWithDetailsAsync(vehicles)
+                    Vehicles = vehicleDtos
                 });
             }
             catch (Exception ex)
@@ -2041,7 +2182,12 @@ namespace OCPP.Core.Management.Controllers
                 CarRegistrationNumber = vehicle.CarRegistrationNumber,
                 DefaultConfig = vehicle.DefaultConfig,
                 CreatedOn = vehicle.CreatedOn,
-                UpdatedOn = vehicle.UpdatedOn
+                UpdatedOn = vehicle.UpdatedOn,
+                AutochargeLinked = !string.IsNullOrEmpty(vehicle.AutochargeMac),
+                AutochargeEnabled = !string.IsNullOrEmpty(vehicle.AutochargeMac) && vehicle.AutochargeEnabled == 1,
+                // Masked: a full MAC would let someone clone the car's ID and charge on this wallet
+                AutochargeMac = AutochargeLinker.Mask(vehicle.AutochargeMac),
+                AutochargeLinkedOn = vehicle.AutochargeLinkedOn
             };
         }
 

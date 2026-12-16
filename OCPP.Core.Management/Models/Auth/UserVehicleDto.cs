@@ -22,6 +22,13 @@ namespace OCPP.Core.Management.Models.Auth
         public string BatteryType { get; set; }
         public string BatteryCapacity { get; set; }
         public string ChargerType { get; set; }
+
+        // Autocharge: the car's MAC is linked (plugging in starts charging when enabled).
+        // AutochargeMac is masked except on admin endpoints.
+        public bool AutochargeLinked { get; set; }
+        public bool AutochargeEnabled { get; set; }
+        public string AutochargeMac { get; set; }
+        public DateTime? AutochargeLinkedOn { get; set; }
     }
 
     public class SessionVehicleResponseDto

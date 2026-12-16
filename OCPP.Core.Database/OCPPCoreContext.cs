@@ -124,6 +124,8 @@ namespace OCPP.Core.Database
 
                 entity.Property(e => e.LastStatus).HasMaxLength(100);
 
+                entity.Property(e => e.LastVehicleId).HasMaxLength(50);
+
                 entity.Property(e => e.Active).HasDefaultValue(1);
             });
 
@@ -323,6 +325,8 @@ namespace OCPP.Core.Database
 
                 entity.Property(e => e.StopReasonDetail).HasMaxLength(200);
 
+                entity.Property(e => e.StartSource).HasMaxLength(20);
+
                 // One active session per OCPP transaction. Racing start requests on the same gun used to
                 // bind several sessions to one transaction, and each was billed separately.
                 entity.HasIndex(e => e.TransactionId, "IX_ChargingSessions_TransactionId_Active")
@@ -496,6 +500,13 @@ namespace OCPP.Core.Database
                 entity.Property(e => e.BatteryCapacityId).HasMaxLength(50);
 
                 entity.Property(e => e.ChargerTypeId).HasMaxLength(50);
+
+                entity.Property(e => e.AutochargeMac).HasMaxLength(20);
+
+                // Autocharge looks up the vehicle by MAC on every "VID:" Authorize / StartTransaction.
+                // Not unique: soft-deleted vehicles (Active = 0) may keep an old MAC; the API enforces
+                // one active vehicle per MAC.
+                entity.HasIndex(e => e.AutochargeMac, "IX_UserVehicles_AutochargeMac");
             });
 
             modelBuilder.Entity<EVCDTO.WalletTransactionLog>(entity =>

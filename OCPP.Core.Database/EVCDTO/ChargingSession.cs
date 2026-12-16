@@ -36,6 +36,9 @@ namespace OCPP.Core.Database.EVCDTO
 
         public string VehicleId { get; set; }
 
+        // How the session was started: "App" or "Autocharge" (see ChargingSessionStartSources). Null on older rows = App.
+        public string StartSource { get; set; }
+
         // Why the session ended — a SessionStopReasons code written by the code path that ended it.
         // Null on sessions closed before these columns existed (readers fall back to wallet-log text).
         public string StopReason { get; set; }

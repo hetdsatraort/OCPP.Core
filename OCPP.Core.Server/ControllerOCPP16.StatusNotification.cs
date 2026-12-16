@@ -95,15 +95,27 @@ namespace OCPP.Core.Server
                         errorCode = ErrorCodes.InternalError;
                     }
 
+                    // Autocharge: the car that sent a "VID:" on this connector has left
+                    if (newStatus == ConnectorStatusEnum.Available)
+                    {
+                        ClearConnectorVehicleId(connectorId);
+                    }
+
                     if (ChargePointStatus.OnlineConnectors.ContainsKey(connectorId))
                     {
                         OnlineConnectorStatus ocs = ChargePointStatus.OnlineConnectors[connectorId];
                         ocs.Status = newStatus;
+                        ocs.RawStatus = statusNotificationRequest.Status.ToString();
+                        if (newStatus == ConnectorStatusEnum.Available)
+                        {
+                            ocs.AutochargeStoppedMac = null;
+                        }
                     }
                     else
                     {
                         OnlineConnectorStatus ocs = new OnlineConnectorStatus();
                         ocs.Status = newStatus;
+                        ocs.RawStatus = statusNotificationRequest.Status.ToString();
                         if (ChargePointStatus.OnlineConnectors.TryAdd(connectorId, ocs))
                         {
                             Logger.LogTrace("StatusNotification => new OnlineConnectorStatus with values: ChargePoint={0} / Connector={1} / newStatus={2}", ChargePointStatus?.Id, connectorId, newStatus.ToString());

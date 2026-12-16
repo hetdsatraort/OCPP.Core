@@ -44,6 +44,19 @@ namespace OCPP.Core.Database
             return decimal.TryParse(latest, out var balance) ? balance : 0m;
         }
 
+        /// <summary>Synchronous <see cref="GetBalanceAsync"/>, for the OCPP server's synchronous message handlers.</summary>
+        public static decimal GetBalance(OCPPCoreContext db, string userId)
+        {
+            var latest = db.WalletTransactionLogs
+                .AsNoTracking()
+                .Where(w => w.UserId == userId && w.Active == 1)
+                .OrderByDescending(w => w.CreatedOn)
+                .Select(w => w.CurrentCreditBalance)
+                .FirstOrDefault();
+
+            return decimal.TryParse(latest, out var balance) ? balance : 0m;
+        }
+
         /// <summary>
         /// Appends a wallet entry against the user's current balance and saves it — together with every other
         /// pending change in <paramref name="db"/> (e.g. the session being closed), atomically.

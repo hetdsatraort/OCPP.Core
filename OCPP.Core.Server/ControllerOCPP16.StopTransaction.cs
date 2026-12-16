@@ -174,6 +174,11 @@ namespace OCPP.Core.Server
                                 transaction.StopReason = stopTransactionRequest.Reason?.ToString() ?? TransactionStopReasons.NotReported;
                                 transaction.StopTime = stopTransactionRequest.Timestamp.UtcDateTime;
                                 DbContext.SaveChanges();
+
+                                if (!closedBySystem)
+                                {
+                                    NoteAutochargeStopped(transaction);
+                                }
                             }
                         }
                         else
