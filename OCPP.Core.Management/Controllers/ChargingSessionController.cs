@@ -2484,6 +2484,19 @@ namespace OCPP.Core.Management.Controllers
                                 billedTxnsThisRun[session.TransactionId.Value] = session.RecId;
                             }
 
+                            // Say why it closed. (This used to read "Balance Went Negative" on every entry,
+                            // whatever the balance, which sent support looking for a wallet bug.)
+                            string closedBecause = session.StopReason == SessionStopReasons.ChargerEnded
+                                ? string.IsNullOrWhiteSpace(transaction.StopReason)
+                                    ? "charger ended the transaction"
+                                    : $"charger ended the transaction ({transaction.StopReason})"
+                                : session.StopReasonDetail ?? "transaction closed by the system";
+                            string closeNote = billedDuplicateOf != null
+                                ? $"Duplicate session, not billed — already billed on session {billedDuplicateOf} (OCPP Txn: {session.TransactionId})"
+                                : $"Session auto-closed - {closedBecause}{(energyConsumed <= 0 ? ", no energy delivered" : "")} (OCPP Txn: {session.TransactionId})";
+                            if (closeNote.Length > 200)
+                                closeNote = closeNote.Substring(0, 200);
+
                             // Posted against the user's CURRENT balance under the wallet lock, saved together
                             // with the session close
                             var walletTx = await WalletLedger.PostAsync(_dbContext, session.UserId, -totalFee,
@@ -2491,7 +2504,7 @@ namespace OCPP.Core.Management.Controllers
                                 {
                                     TransactionType = "Debit",
                                     ChargingSessionId = session.RecId,
-                                    AdditionalInfo1 = $"Session auto-closed - Balance Went Negative. OCPP transaction {session.TransactionId} already stopped",
+                                    AdditionalInfo1 = closeNote,
                                     AdditionalInfo2 = $"Energy: {energyConsumed:F3} kWh @ ₹{tariffValue}/kWh = ₹{totalFee:F2}",
                                     AdditionalInfo3 = $"Meter: {startMeter:F3} → {endMeter:F3} kWh"
                                 });
