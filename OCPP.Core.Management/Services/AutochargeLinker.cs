@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using OCPP.Core.Database;
 using OCPP.Core.Database.EVCDTO;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 
@@ -14,7 +15,11 @@ namespace OCPP.Core.Management.Services
     /// </summary>
     public static class AutochargeLinker
     {
-        public sealed record LinkResult(bool Success, string Message, string Mac = null);
+        public sealed record LinkResult(bool Success, string Message, string Mac = null)
+        {
+            /// <summary>Vehicles of OTHER users the car was taken from (hand-over). Their owners must be told.</summary>
+            public IReadOnlyList<UserVehicle> TakenFrom { get; init; } = Array.Empty<UserVehicle>();
+        }
 
         public static string[] BlockedMacs(IConfiguration config) =>
             config.GetSection("Autocharge:BlockedMacs").Get<string[]>() ?? Array.Empty<string>();
@@ -25,8 +30,13 @@ namespace OCPP.Core.Management.Services
 
         /// <summary>
         /// Links <paramref name="rawMac"/> to <paramref name="vehicle"/> and turns Autocharge on (not saved:
-        /// the caller saves). Refused when the MAC can't identify a single car or another user's vehicle has
-        /// it. Moved over when another vehicle of the same user had it.
+        /// the caller saves). Refused when the MAC can't identify a single car.
+        ///
+        /// A car has exactly one paying account (the charger only sends the MAC, never who is driving), so
+        /// linking it here takes it away from whichever vehicle held it: hand-over. The app can only link a
+        /// car that is plugged into the charger, i.e. by whoever is with it (new owner, change of payer);
+        /// admins can move it directly. The caller must save, then notify the owners in
+        /// <see cref="LinkResult.TakenFrom"/> so a hand-over is never silent.
         /// </summary>
         public static async Task<LinkResult> LinkAsync(OCPPCoreContext db, IConfiguration config, UserVehicle vehicle, string rawMac)
         {
@@ -46,23 +56,23 @@ namespace OCPP.Core.Management.Services
                 .Where(v => v.AutochargeMac == mac && v.Active == 1 && v.RecId != vehicle.RecId)
                 .ToListAsync();
 
-            if (holders.Any(v => v.UserId != vehicle.UserId))
-                return new LinkResult(false, "This car is already set up for Autocharge on another account. Please contact support.");
-
-            // Same user re-linking the car to another of their vehicles: only one may hold it
+            // Only one vehicle may hold the car: take it from the previous holder(s)
             foreach (var other in holders)
             {
-                other.AutochargeMac = null;
-                other.AutochargeEnabled = 0;
-                other.AutochargeLinkedOn = null;
-                other.UpdatedOn = DateTime.UtcNow;
+                Unlink(other);
             }
+            var takenFrom = holders.Where(v => v.UserId != vehicle.UserId).ToList();
 
             vehicle.AutochargeMac = mac;
             vehicle.AutochargeEnabled = 1;
             vehicle.AutochargeLinkedOn = DateTime.UtcNow;
             vehicle.UpdatedOn = DateTime.UtcNow;
-            return new LinkResult(true, "Autocharge is on: next time, just plug in to start charging.", mac);
+            return new LinkResult(true, takenFrom.Count > 0
+                ? "Autocharge is on. This car was set up on another account before; it is now paid from yours, and the previous account has been told."
+                : "Autocharge is on: next time, just plug in to start charging.", mac)
+            {
+                TakenFrom = takenFrom
+            };
         }
 
         /// <summary>Removes the MAC from the vehicle (not saved: the caller saves)</summary>

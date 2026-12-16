@@ -96,6 +96,13 @@ namespace OCPP.Core.Management.Services.Notifications
 
         /// <summary>Ticket status changed: tray item to the customer; email when it is resolved.</summary>
         Task NotifyTicketStatusChangedAsync(string ticketRecId, string previousStatus);
+
+        /// <summary>
+        /// A car's Autocharge link was handed over to another account: tray item to the previous owner,
+        /// so plugging that car in no longer silently stops being billed to them.
+        /// </summary>
+        /// <param name="previousVehicle">The previous owner's vehicle, already unlinked (its MAC is gone, so it is passed)</param>
+        Task NotifyAutochargeMovedAsync(UserVehicle previousVehicle, string mac, bool byAdmin);
     }
 
     public class NotificationService : INotificationService
@@ -193,6 +200,37 @@ namespace OCPP.Core.Management.Services.Notifications
                         Balance = newBalance,
                         CtaUrl = NotificationLinks.AppUrl(_configuration, WalletRoute)
                     });
+
+                await SaveAsync(notification);
+            });
+
+        public Task NotifyAutochargeMovedAsync(UserVehicle previousVehicle, string mac, bool byAdmin) =>
+            SafeAsync(nameof(NotifyAutochargeMovedAsync), previousVehicle?.RecId, async () =>
+            {
+                if (previousVehicle == null) return;
+
+                var user = await GetActiveUserAsync(previousVehicle.UserId);
+                if (user == null) return;
+
+                string car = string.IsNullOrWhiteSpace(previousVehicle.CarRegistrationNumber)
+                    ? "your car"
+                    : $"your car {previousVehicle.CarRegistrationNumber}";
+                string maskedMac = AutochargeLinker.Mask(mac);
+
+                var notification = Build(user,
+                    NotificationTypes.AutochargeMoved, NotificationCategories.Account, NotificationSeverities.Warning, "bolt",
+                    "Autocharge moved to another account",
+                    byAdmin
+                        ? $"HyCharge support moved Autocharge for {car} (vehicle ID {maskedMac}) to another account. Plugging it in no longer charges your wallet. If you didn't expect this, contact support."
+                        : $"Autocharge for {car} (vehicle ID {maskedMac}) was set up on another HyCharge account. Plugging it in no longer charges your wallet. If you didn't expect this, contact support.",
+                    new[]
+                    {
+                        NotificationAction.Primary("Contact support", SupportRoute, "support_agent"),
+                        NotificationAction.Secondary("My vehicles", VehiclesRoute, "directions_car"),
+                    },
+                    "UserVehicle", previousVehicle.RecId,
+                    // One per hand-over: the same car may legitimately move back and forth
+                    $"{NotificationTypes.AutochargeMoved}:{previousVehicle.RecId}:{DateTime.UtcNow.Ticks}");
 
                 await SaveAsync(notification);
             });

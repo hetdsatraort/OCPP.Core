@@ -1084,6 +1084,7 @@ namespace OCPP.Core.Management.Controllers
 
                 string admin = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
                 string message;
+                IReadOnlyList<UserVehicle> takenFrom = Array.Empty<UserVehicle>();
                 if (string.IsNullOrWhiteSpace(request.Mac))
                 {
                     AutochargeLinker.Unlink(vehicle);
@@ -1095,11 +1096,22 @@ namespace OCPP.Core.Management.Controllers
                     if (!result.Success)
                         return Ok(new UserVehicleResponseDto { Success = false, Message = result.Message });
 
+                    takenFrom = result.TakenFrom;
                     vehicle.AutochargeEnabled = request.Enabled ? 1 : 0;
                     message = request.Enabled ? "Autocharge set up for this vehicle" : "Autocharge linked but paused";
+                    if (takenFrom.Count > 0)
+                        message += $" (moved from {takenFrom.Count} other account{(takenFrom.Count > 1 ? "s" : "")}, who have been notified)";
                 }
 
                 await _dbContext.SaveChangesAsync();
+
+                // Hand-over from another account: tell the previous owner (never throws)
+                foreach (var previous in takenFrom)
+                {
+                    _logger.LogWarning("Admin {Admin} handed Autocharge MAC {Mac} over from vehicle {OldVehicleId} (user {OldUserId}) to vehicle {VehicleId} (user {UserId})",
+                        admin, vehicle.AutochargeMac, previous.RecId, previous.UserId, vehicle.RecId, vehicle.UserId);
+                    await _notifications.NotifyAutochargeMovedAsync(previous, vehicle.AutochargeMac, byAdmin: true);
+                }
 
                 _logger.LogInformation("Admin {Admin} set Autocharge of vehicle {VehicleId} (user {UserId}) to MAC={Mac} Enabled={Enabled}",
                     admin, vehicle.RecId, vehicle.UserId, vehicle.AutochargeMac ?? "(none)", vehicle.AutochargeEnabled);

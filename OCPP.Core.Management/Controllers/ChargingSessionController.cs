@@ -619,6 +619,14 @@ namespace OCPP.Core.Management.Controllers
                 {
                     session.VehicleId ??= vehicle.RecId;
                     await _dbContext.SaveChangesAsync();
+
+                    // Hand-over from another account: tell the previous owner (never throws)
+                    foreach (var previous in result.TakenFrom)
+                    {
+                        _logger.LogWarning("Autocharge: MAC {Mac} handed over from vehicle {OldVehicleId} (user {OldUserId}) to vehicle {VehicleId} (user {UserId})",
+                            mac, previous.RecId, previous.UserId, vehicle.RecId, userId);
+                        await _notifications.NotifyAutochargeMovedAsync(previous, mac, byAdmin: false);
+                    }
                 }
 
                 _logger.LogInformation("Autocharge: link MAC {Mac} to vehicle {VehicleId} of user {UserId} (session {SessionId}) => {Success}: {Message}",

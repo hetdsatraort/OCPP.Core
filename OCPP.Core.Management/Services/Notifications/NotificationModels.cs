@@ -17,6 +17,7 @@ namespace OCPP.Core.Management.Services.Notifications
         public const string TicketResolved = "TicketResolved";
         public const string TicketClosed = "TicketClosed";
         public const string TicketReopened = "TicketReopened";
+        public const string AutochargeMoved = "AutochargeMoved";
 
         // Admin / support desk
         public const string AdminTicketCreated = "AdminTicketCreated";
