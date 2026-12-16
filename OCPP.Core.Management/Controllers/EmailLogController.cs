@@ -33,7 +33,7 @@ namespace OCPP.Core.Management.Controllers
     public class EmailLogController : ControllerBase
     {
         private const int DefaultDays = 7;
-        private const int MaxStatsDays = 31;
+        private const int MaxStatsDays = 92;
         private const int MaxPageSize = 100;
         /// <summary>A search matching more customers than this asks the admin to narrow it down</summary>
         private const int MaxSearchUsers = 200;
@@ -214,7 +214,7 @@ namespace OCPP.Core.Management.Controllers
         }
 
         /// <summary>
-        /// Totals by status and template for a period (at most 31 days), the live queue, and how many
+        /// Totals by status and template for a period (at most MaxStatsDays), the live queue, and how many
         /// customers switched each kind of email off.
         /// GET /api/EmailLog/stats?from=&amp;to=
         /// </summary>

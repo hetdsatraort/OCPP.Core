@@ -21,8 +21,9 @@ namespace OCPP.Core.Management.Controllers
     /// - Bounded by a date range (default: last 7 days), except for exact-reference searches.
     /// - Keyset paging on (CreatedOn, RecId) via an opaque cursor: no OFFSET and no COUNT(*).
     /// - Customer names and session places are looked up for the page only.
-    /// - Stats are limited to MaxStatsDays. Balances are stored as text, so amounts are summed in
-    ///   memory from a narrow projection (two balances and a few flags per row).
+    /// - Stats are limited to MaxStatsDays. Balances are stored as text, so amounts can't be summed in
+    ///   SQL: rows stream from a narrow projection (two balances and a few flags, all in the covering
+    ///   index) into running totals, so memory stays flat however long the period.
     ///
     /// The source of an entry (top-up, charging, roaming, adjustment) is not stored; it is worked out
     /// from what every writer already records — see SourceOf and ApplySource, which must agree.
@@ -33,7 +34,7 @@ namespace OCPP.Core.Management.Controllers
     public class WalletLogController : ControllerBase
     {
         private const int DefaultDays = 7;
-        private const int MaxStatsDays = 31;
+        private const int MaxStatsDays = 92;
         private const int MaxPageSize = 100;
         /// <summary>A search matching more customers than this asks the admin to narrow it down</summary>
         private const int MaxSearchUsers = 200;
@@ -261,7 +262,7 @@ namespace OCPP.Core.Management.Controllers
         }
 
         /// <summary>
-        /// Money in and out for a period (at most 31 days), by source, and the balances customers hold now.
+        /// Money in and out for a period (at most MaxStatsDays), by source, and the balances customers hold now.
         /// GET /api/WalletLog/stats?from=&amp;to=
         /// </summary>
         [HttpGet("stats")]
@@ -280,8 +281,13 @@ namespace OCPP.Core.Management.Controllers
 
             try
             {
-                // Balances are text columns, so sum in memory from the narrowest projection
-                var rows = await _dbContext.WalletTransactionLogs.AsNoTracking()
+                // Balances are text columns, so they are summed here, not in SQL. Rows are streamed from the
+                // narrowest projection (covered by IX_WalletTransactionLogs_CreatedOn) into running totals:
+                // memory grows with the number of customers, not the number of entries.
+                var bySource = WalletLogSources.All.ToDictionary(s => s, _ => new Totals());
+                var customers = new HashSet<string>();
+
+                var rows = _dbContext.WalletTransactionLogs.AsNoTracking()
                     .Where(w => w.Active == 1 && w.CreatedOn >= fromUtc && w.CreatedOn < toUtc)
                     .Select(w => new
                     {
@@ -293,15 +299,25 @@ namespace OCPP.Core.Management.Controllers
                         TopUpNote = w.AdditionalInfo1 != null && w.AdditionalInfo1.StartsWith(TopUpNotePrefix),
                         RoamingNote = w.AdditionalInfo1 != null && w.AdditionalInfo1.StartsWith(RoamingNotePrefix)
                     })
-                    .ToListAsync();
+                    .AsAsyncEnumerable();
 
-                var entries = rows.Select(r => new
+                await foreach (var r in rows.WithCancellation(HttpContext.RequestAborted))
                 {
-                    r.UserId,
-                    Debit = IsDebit(r.TransactionType),
-                    Source = SourceOf(r.TransactionType, r.HasSession, r.TopUpNote, r.RoamingNote),
-                    Amount = ParseBalance(r.CurrentCreditBalance) - ParseBalance(r.PreviousCreditBalance)
-                }).ToList();
+                    var amount = ParseBalance(r.CurrentCreditBalance) - ParseBalance(r.PreviousCreditBalance);
+                    var totals = bySource[SourceOf(r.TransactionType, r.HasSession, r.TopUpNote, r.RoamingNote)];
+                    if (IsDebit(r.TransactionType))
+                    {
+                        totals.DebitCount++;
+                        totals.DebitTotal -= amount; // debits are posted negative; report them as positive
+                    }
+                    else
+                    {
+                        totals.CreditCount++;
+                        totals.CreditTotal += amount;
+                    }
+                    if (r.UserId != null)
+                        customers.Add(r.UserId);
+                }
 
                 // Right now: what active customers hold, and what those in the red owe
                 var balances = await _dbContext.Users.AsNoTracking()
@@ -311,8 +327,11 @@ namespace OCPP.Core.Management.Controllers
                     .ToListAsync();
                 var parsed = balances.Select(ParseBalance).ToList();
 
-                var creditTotal = entries.Where(e => !e.Debit).Sum(e => e.Amount);
-                var debitTotal = -entries.Where(e => e.Debit).Sum(e => e.Amount);
+                var all = bySource.Values;
+                var creditTotal = all.Sum(t => t.CreditTotal);
+                var debitTotal = all.Sum(t => t.DebitTotal);
+                var creditCount = all.Sum(t => t.CreditCount);
+                var debitCount = all.Sum(t => t.DebitCount);
 
                 var response = new WalletLogStatsResponse
                 {
@@ -321,26 +340,26 @@ namespace OCPP.Core.Management.Controllers
                     From = fromUtc,
                     To = toUtc,
                     RangeClamped = clamped,
-                    Total = entries.Count,
-                    CreditCount = entries.Count(e => !e.Debit),
+                    Total = creditCount + debitCount,
+                    CreditCount = creditCount,
                     CreditTotal = creditTotal,
-                    DebitCount = entries.Count(e => e.Debit),
+                    DebitCount = debitCount,
                     DebitTotal = debitTotal,
                     Net = creditTotal - debitTotal,
-                    Customers = entries.Select(e => e.UserId).Distinct().Count(),
+                    Customers = customers.Count,
                     BySource = WalletLogSources.All
                         .Select(s =>
                         {
-                            var of = entries.Where(e => e.Source == s).ToList();
+                            var t = bySource[s];
                             return new WalletLogSourceStats
                             {
                                 Source = s,
                                 Label = WalletLogSources.Label(s),
-                                Count = of.Count,
-                                CreditCount = of.Count(e => !e.Debit),
-                                CreditTotal = of.Where(e => !e.Debit).Sum(e => e.Amount),
-                                DebitCount = of.Count(e => e.Debit),
-                                DebitTotal = -of.Where(e => e.Debit).Sum(e => e.Amount)
+                                Count = t.CreditCount + t.DebitCount,
+                                CreditCount = t.CreditCount,
+                                CreditTotal = t.CreditTotal,
+                                DebitCount = t.DebitCount,
+                                DebitTotal = t.DebitTotal
                             };
                         })
                         .Where(s => s.Count > 0)
@@ -361,6 +380,16 @@ namespace OCPP.Core.Management.Controllers
                 _logger.LogError(ex, "Error reading wallet log stats");
                 return StatusCode(500, new WalletLogStatsResponse { Success = false, Message = "Internal server error." });
             }
+        }
+
+        /// <summary>Running totals for one source while the stats stream through the period</summary>
+        private sealed class Totals
+        {
+            public int CreditCount;
+            public decimal CreditTotal;
+            public int DebitCount;
+            /// <summary>Positive: money taken</summary>
+            public decimal DebitTotal;
         }
 
         // ─────────────────────────────────────────────────────────────────────
