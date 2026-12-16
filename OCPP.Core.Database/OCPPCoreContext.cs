@@ -532,6 +532,21 @@ namespace OCPP.Core.Database
                     .IsUnique()
                     .HasFilter("[ChargingSessionId] IS NOT NULL AND [TransactionType] = 'Debit' AND [Active] = 1");
 
+                // Admin wallet log (WalletLogController): active rows by date, newest first (read backwards),
+                // keyset-paged on (CreatedOn, RecId). Carries the columns the period stats read and the
+                // filters use, so the stats never touch the table rows.
+                entity.HasIndex(e => new { e.CreatedOn, e.RecId }, "IX_WalletTransactionLogs_CreatedOn")
+                    .HasFilter("[Active] = 1")
+                    .IncludeProperties(e => new
+                    {
+                        e.UserId,
+                        e.TransactionType,
+                        e.PreviousCreditBalance,
+                        e.CurrentCreditBalance,
+                        e.ChargingSessionId,
+                        e.AdditionalInfo1
+                    });
+
                 entity.HasOne<EVCDTO.Users>()
                     .WithMany()
                     .HasForeignKey(d => d.UserId)
