@@ -1577,6 +1577,11 @@ namespace OCPP.Core.Database.Migrations
 
                     b.HasIndex("UserId");
 
+                    b.HasIndex(new[] { "CreatedOn", "RecId" }, "IX_WalletTransactionLogs_CreatedOn")
+                        .HasFilter("[Active] = 1");
+
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex(new[] { "CreatedOn", "RecId" }, "IX_WalletTransactionLogs_CreatedOn"), new[] { "UserId", "TransactionType", "PreviousCreditBalance", "CurrentCreditBalance", "ChargingSessionId", "AdditionalInfo1" });
+
                     b.HasIndex(new[] { "ChargingSessionId" }, "IX_WalletTransactionLogs_SessionDebit")
                         .IsUnique()
                         .HasFilter("[ChargingSessionId] IS NOT NULL AND [TransactionType] = 'Debit' AND [Active] = 1");
