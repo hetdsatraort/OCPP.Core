@@ -113,6 +113,13 @@ namespace OCPP.Core.Database.Migrations
                     b.Property<DateTime?>("LastStatusTime")
                         .HasColumnType("datetime2");
 
+                    b.Property<string>("LastVehicleId")
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
+
+                    b.Property<DateTime?>("LastVehicleIdTime")
+                        .HasColumnType("datetime2");
+
                     b.HasKey("ChargePointId", "ConnectorId");
 
                     b.ToTable("ConnectorStatus", (string)null);
@@ -536,6 +543,10 @@ namespace OCPP.Core.Database.Migrations
                     b.Property<string>("StartMeterReading")
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
+
+                    b.Property<string>("StartSource")
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
 
                     b.Property<DateTime>("StartTime")
                         .HasColumnType("datetime2");
@@ -1386,6 +1397,16 @@ namespace OCPP.Core.Database.Migrations
                     b.Property<int>("Active")
                         .HasColumnType("int");
 
+                    b.Property<int>("AutochargeEnabled")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("AutochargeLinkedOn")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("AutochargeMac")
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
                     b.Property<string>("BatteryCapacityId")
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
@@ -1428,6 +1449,8 @@ namespace OCPP.Core.Database.Migrations
                         .HasColumnType("nvarchar(50)");
 
                     b.HasKey("RecId");
+
+                    b.HasIndex(new[] { "AutochargeMac" }, "IX_UserVehicles_AutochargeMac");
 
                     b.ToTable("UserVehicles");
                 });
