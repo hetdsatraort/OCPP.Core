@@ -9,6 +9,8 @@ namespace OCPP.Core.Management.Models.ChargingHub
         public string ChargingHubId { get; set; }
         public int ChargingGunCount { get; set; }
         public string ChargingStationImage { get; set; }
+        public string CurrentType { get; set; }   // "AC" | "DC"
+        public string VehicleType { get; set; }   // "Car" | "Bike"
         public DateTime CreatedOn { get; set; }
         public DateTime UpdatedOn { get; set; }
         

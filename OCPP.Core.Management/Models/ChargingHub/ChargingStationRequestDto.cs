@@ -20,6 +20,16 @@ namespace OCPP.Core.Management.Models.ChargingHub
         public int ChargingGunCount { get; set; }
         
         public string ChargingStationImage { get; set; }
+
+        /// <summary>
+        /// "AC" or "DC" (any casing). Optional: a new station defaults to "AC"; an update keeps the current value.
+        /// </summary>
+        public string CurrentType { get; set; }
+
+        /// <summary>
+        /// "Car" or "Bike" (any casing). Optional: a new station defaults to "Car"; an update keeps the current value.
+        /// </summary>
+        public string VehicleType { get; set; }
     }
 
     public class ChargingStationUpdateDto : ChargingStationRequestDto

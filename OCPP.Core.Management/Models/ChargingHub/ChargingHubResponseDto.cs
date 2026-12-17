@@ -141,7 +141,9 @@ namespace OCPP.Core.Management.Models.ChargingHub
         public string ChargePointName { get; set; }
         public int ChargingGunCount { get; set; }
         public string ChargingStationImage { get; set; }
-        
+        public string CurrentType { get; set; }   // "AC" | "DC"
+        public string VehicleType { get; set; }   // "Car" | "Bike"
+
         // Calculated fields
         public int TotalChargers { get; set; }
         public int AvailableChargers { get; set; }

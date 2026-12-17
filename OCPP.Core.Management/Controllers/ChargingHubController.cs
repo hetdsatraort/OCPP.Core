@@ -449,6 +449,17 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
+                if (!TryResolveStationTypes(request,
+                        Database.EVCDTO.ChargingStationTypes.AC, Database.EVCDTO.ChargingStationTypes.Car,
+                        out var currentType, out var vehicleType, out var typeError))
+                {
+                    return Ok(new ChargingStationResponseDto
+                    {
+                        Success = false,
+                        Message = typeError
+                    });
+                }
+
                 // Check if ChargePoint exists, if not create it
                 var chargePoint = await _dbContext.ChargePoints.FirstOrDefaultAsync(cp => cp.ChargePointId == request.ChargingPointId);
                 if (chargePoint == null)
@@ -474,6 +485,8 @@ namespace OCPP.Core.Management.Controllers
                     ChargingPointId = request.ChargingPointId,
                     ChargingGunCount = request.ChargingGunCount,
                     ChargingStationImage = request.ChargingStationImage,
+                    CurrentType = currentType,
+                    VehicleType = vehicleType,
                     Active = 1,
                     CreatedOn = DateTime.UtcNow,
                     UpdatedOn = DateTime.UtcNow
@@ -530,11 +543,24 @@ namespace OCPP.Core.Management.Controllers
                     });
                 }
 
+                // Omitted types keep the station's current values (older clients don't send them)
+                if (!TryResolveStationTypes(request, station.CurrentType, station.VehicleType,
+                        out var currentType, out var vehicleType, out var typeError))
+                {
+                    return Ok(new ChargingStationResponseDto
+                    {
+                        Success = false,
+                        Message = typeError
+                    });
+                }
+
                 // Update properties
                 station.ChargingHubId = request.ChargingHubId;
                 station.ChargingPointId = request.ChargingPointId;
                 station.ChargingGunCount = request.ChargingGunCount;
                 station.ChargingStationImage = request.ChargingStationImage;
+                station.CurrentType = currentType;
+                station.VehicleType = vehicleType;
                 station.UpdatedOn = DateTime.UtcNow;
 
                 var chargePoint = await _dbContext.ChargePoints.FirstOrDefaultAsync(cp => cp.ChargePointId == request.ChargingPointId);
@@ -1211,6 +1237,8 @@ namespace OCPP.Core.Management.Controllers
                             ChargePointName = chargePoint?.Name,
                             ChargingGunCount = station.ChargingGunCount,
                             ChargingStationImage = station.ChargingStationImage,
+                            CurrentType = station.CurrentType,
+                            VehicleType = station.VehicleType,
                             TotalChargers = chargers.Count,
                             AvailableChargers = stationAvailable,
                             Chargers = chargerDtos
@@ -1861,6 +1889,8 @@ namespace OCPP.Core.Management.Controllers
                 ChargingHubId = station.ChargingHubId,
                 ChargingGunCount = station.ChargingGunCount,
                 ChargingStationImage = station.ChargingStationImage,
+                CurrentType = station.CurrentType,
+                VehicleType = station.VehicleType,
                 CreatedOn = station.CreatedOn,
                 UpdatedOn = station.UpdatedOn,
                 ChargePointName = chargePoint?.Name,
@@ -1868,6 +1898,41 @@ namespace OCPP.Core.Management.Controllers
                 HubCity = hub?.City,
                 HubState = hub?.State
             };
+        }
+
+        /// <summary>
+        /// Resolves the station's AC/DC and Car/Bike values from a request: a blank value falls back to
+        /// the given default, a known value is normalised ("dc" → "DC"), anything else is an error.
+        /// </summary>
+        private static bool TryResolveStationTypes(
+            ChargingStationRequestDto request,
+            string currentTypeDefault,
+            string vehicleTypeDefault,
+            out string currentType,
+            out string vehicleType,
+            out string error)
+        {
+            currentType = string.IsNullOrWhiteSpace(request.CurrentType)
+                ? currentTypeDefault ?? Database.EVCDTO.ChargingStationTypes.AC
+                : Database.EVCDTO.ChargingStationTypes.NormalizeCurrentType(request.CurrentType);
+
+            vehicleType = string.IsNullOrWhiteSpace(request.VehicleType)
+                ? vehicleTypeDefault ?? Database.EVCDTO.ChargingStationTypes.Car
+                : Database.EVCDTO.ChargingStationTypes.NormalizeVehicleType(request.VehicleType);
+
+            if (currentType == null)
+            {
+                error = "Current type must be AC or DC";
+                return false;
+            }
+            if (vehicleType == null)
+            {
+                error = "Vehicle type must be Car or Bike";
+                return false;
+            }
+
+            error = null;
+            return true;
         }
 
         private ChargerDto MapToChargerDto(ConnectorStatus connector, string stationRecId = null, string chargePointName = null)

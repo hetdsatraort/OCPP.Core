@@ -353,6 +353,17 @@ namespace OCPP.Core.Database
 
                 entity.Property(e => e.ChargingStationImage).HasMaxLength(50);
 
+                // Existing rows backfill to AC / Car via the column defaults.
+                entity.Property(e => e.CurrentType)
+                    .IsRequired()
+                    .HasMaxLength(10)
+                    .HasDefaultValue(EVCDTO.ChargingStationTypes.AC);
+
+                entity.Property(e => e.VehicleType)
+                    .IsRequired()
+                    .HasMaxLength(10)
+                    .HasDefaultValue(EVCDTO.ChargingStationTypes.Car);
+
                 entity.HasOne<ChargePoint>()
                     .WithMany()
                     .HasForeignKey(d => d.ChargingPointId)
