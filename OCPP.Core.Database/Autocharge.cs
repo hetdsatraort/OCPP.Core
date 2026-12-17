@@ -23,6 +23,10 @@ namespace OCPP.Core.Database
         /// <summary>ChargingSession.StartSource: started by the charger from the plugged-in car's MAC</summary>
         public const string StartSourceAutocharge = "Autocharge";
 
+        /// <summary>True for ChargingSession.StartSource "Autocharge"; null/empty (older rows) and "App" are app starts</summary>
+        public static bool IsAutochargeStartSource(string startSource) =>
+            string.Equals(startSource, StartSourceAutocharge, StringComparison.OrdinalIgnoreCase);
+
         /// <summary>True for an idTag the charger built from the vehicle MAC ("VID:...")</summary>
         public static bool IsAutochargeIdTag(string idTag) =>
             !string.IsNullOrEmpty(idTag) && idTag.StartsWith(IdTagPrefix, StringComparison.OrdinalIgnoreCase);

@@ -1227,7 +1227,10 @@ namespace OCPP.Core.Management.Controllers
                 SoCGainPct           = socGain.HasValue     ? Math.Round(socGain.Value, 1)    : (double?)null,
                 Status               = isActive ? "Active" : "Completed",
                 IsLiveEstimate       = live != null,
-                TransactionId        = s.TransactionId
+                TransactionId        = s.TransactionId,
+                StartSource          = Database.Autocharge.IsAutochargeStartSource(s.StartSource)
+                                           ? Database.Autocharge.StartSourceAutocharge
+                                           : Database.Autocharge.StartSourceApp
             };
         }
 
@@ -1554,7 +1557,7 @@ namespace OCPP.Core.Management.Controllers
                 "Start Meter (kWh),End Meter (kWh),Energy (kWh)," +
                 "Tariff (INR/kWh),Total Fee (INR)," +
                 "SoC Start (%),SoC End (%),SoC Gain (%)," +
-                "Status,Transaction ID");
+                "Status,Started By,Transaction ID");
 
             foreach (var r in rows)
             {
@@ -1586,6 +1589,7 @@ namespace OCPP.Core.Management.Controllers
                     r.SoCEndPct?.ToString("F1")   ?? "",
                     r.SoCGainPct?.ToString("F1")  ?? "",
                     CsvEscape(r.Status),
+                    CsvEscape(r.StartSource),
                     r.TransactionId?.ToString() ?? ""
                 }));
             }

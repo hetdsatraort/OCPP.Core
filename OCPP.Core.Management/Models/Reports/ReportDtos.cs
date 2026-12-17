@@ -98,6 +98,8 @@ namespace OCPP.Core.Management.Models.Reports
         /// <summary>True when EnergyKwh / TotalFeeInr / EndMeterKwh are running values of an active session, not the final bill.</summary>
         public bool IsLiveEstimate { get; set; }
         public int? TransactionId { get; set; }
+        /// <summary>How the session was started: "App" or "Autocharge" (older rows without one are App).</summary>
+        public string StartSource { get; set; }
     }
 
     // ── Totals across every page of the session list ─────────────────────────
