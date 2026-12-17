@@ -55,6 +55,13 @@ namespace OCPP.Core.Management.Models.UnifiedCharging
         public string ImageId { get; set; }
         /// <summary>Last-synced OCPI EVSE status; Partner only.</summary>
         public string Status { get; set; }
+        /// <summary>
+        /// "AC" or "DC". Local: the station's setting. Partner: "DC" if any connector's OCPI
+        /// power_type is DC, "AC" if all are AC, null when the partner sent none.
+        /// </summary>
+        public string CurrentType { get; set; }
+        /// <summary>"Car" or "Bike"; Local only (OCPI doesn't say, so null for Partner).</summary>
+        public string VehicleType { get; set; }
         public int TotalConnectors { get; set; }
         public int AvailableConnectors { get; set; }
         public List<UnifiedConnectorDto> Connectors { get; set; } = new List<UnifiedConnectorDto>();

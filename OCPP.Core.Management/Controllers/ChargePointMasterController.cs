@@ -85,7 +85,7 @@ namespace OCPP.Core.Management.Controllers
                         join h in _dbContext.ChargingHubs on s.ChargingHubId equals h.RecId
                         where s.Active == 1 && h.Active == 1 && s.ChargingPointId != null
                         orderby s.CreatedOn
-                        select new { s.ChargingPointId, HubId = h.RecId, h.ChargingHubName, h.City })
+                        select new { s.ChargingPointId, HubId = h.RecId, h.ChargingHubName, h.City, s.CurrentType, s.VehicleType })
                         .ToListAsync())
                     .GroupBy(x => x.ChargingPointId, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
@@ -103,7 +103,10 @@ namespace OCPP.Core.Management.Controllers
                         lastActivity = summary?.LastActivity,
                         hubId = hub?.HubId,
                         hubName = hub?.ChargingHubName,
-                        hubCity = hub?.City
+                        hubCity = hub?.City,
+                        // From the same station; null when the chargepoint isn't in a hub
+                        currentType = hub?.CurrentType,
+                        vehicleType = hub?.VehicleType
                     };
                 });
 

@@ -48,7 +48,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] string userId = null,
             [FromQuery] DateTime? from = null,
             [FromQuery] DateTime? to = null,
-            [FromQuery] int tzOffsetMinutes = 330)
+            [FromQuery] int tzOffsetMinutes = 330,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -56,7 +58,7 @@ namespace OCPP.Core.Management.Controllers
 
                 var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
                 var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
-                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, null);
+                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, null, currentType, vehicleType);
                 var sessions = await query.ToListAsync();
 
                 var completed = sessions.Where(s => s.EndTime != DateTime.MinValue).ToList();
@@ -129,7 +131,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 50,
             [FromQuery] int tzOffsetMinutes = 330,
-            [FromQuery] bool excludeZeroEnergy = false)
+            [FromQuery] bool excludeZeroEnergy = false,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -137,7 +141,7 @@ namespace OCPP.Core.Management.Controllers
 
                 var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
                 var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
-                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, status);
+                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, status, currentType, vehicleType);
 
                 // Summary covers every page; taken before the zero-energy filter so it can say how many are hidden
                 var stats = await query
@@ -197,7 +201,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] DateTime? from = null,
             [FromQuery] DateTime? to = null,
             [FromQuery] string granularity = "day",
-            [FromQuery] int tzOffsetMinutes = 330)
+            [FromQuery] int tzOffsetMinutes = 330,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -205,7 +211,7 @@ namespace OCPP.Core.Management.Controllers
 
                 var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
                 var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
-                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, null);
+                var query = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, null, currentType, vehicleType);
 
                 // Project minimal fields needed for aggregation
                 var raw = await query
@@ -293,16 +299,25 @@ namespace OCPP.Core.Management.Controllers
         public async Task<IActionResult> GetHubPerformance(
             [FromQuery] DateTime? from = null,
             [FromQuery] DateTime? to = null,
-            [FromQuery] int tzOffsetMinutes = 330)
+            [FromQuery] int tzOffsetMinutes = 330,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
                 EnforceAdminOnly();
 
-                // Load infrastructure
+                // Load infrastructure (only AC/DC and Car/Bike-matching stations and their guns when filtered;
+                // every hub stays listed, with zeros where none match)
                 var allHubs     = await _dbContext.ChargingHubs.Where(h => h.Active == 1).ToListAsync();
-                var allStations = await _dbContext.ChargingStations.Where(cs => cs.Active == 1).ToListAsync();
+                var allStations = await FilterStationsByType(_dbContext.ChargingStations.Where(cs => cs.Active == 1), currentType, vehicleType)
+                                      .ToListAsync();
                 var allGuns     = await _dbContext.ChargingGuns.Where(g => g.Active == 1).ToListAsync();
+                if (IsStationTypeFilter(currentType, vehicleType))
+                {
+                    var keptStationIds = allStations.Select(s => s.RecId).ToHashSet();
+                    allGuns = allGuns.Where(g => keptStationIds.Contains(g.ChargingStationId)).ToList();
+                }
 
                 var stationsByHub = allStations.GroupBy(s => s.ChargingHubId)
                                                .ToDictionary(g => g.Key, g => g.ToList());
@@ -315,6 +330,8 @@ namespace OCPP.Core.Management.Controllers
                 var sessionQuery = _dbContext.ChargingSessions.Where(s => s.Active == 1).AsQueryable();
                 if (fromUtc.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime >= fromUtc.Value);
                 if (toUtcExclusive.HasValue) sessionQuery = sessionQuery.Where(s => s.StartTime < toUtcExclusive.Value);
+                var typedStationIds = await ResolveTypedStationIdsAsync(currentType, vehicleType);
+                if (typedStationIds != null) sessionQuery = sessionQuery.Where(s => typedStationIds.Contains(s.ChargingStationID));
 
                 var allSessions = await sessionQuery.AsNoTracking().ToListAsync();
                 var live        = await ActiveSessionLiveValues.LoadAsync(_dbContext, allSessions);
@@ -388,7 +405,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] string hubId = null,
             [FromQuery] DateTime? from = null,
             [FromQuery] DateTime? to = null,
-            [FromQuery] int tzOffsetMinutes = 330)
+            [FromQuery] int tzOffsetMinutes = 330,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -397,6 +416,7 @@ namespace OCPP.Core.Management.Controllers
                 var stationQuery = _dbContext.ChargingStations.Where(cs => cs.Active == 1).AsQueryable();
                 if (!string.IsNullOrEmpty(hubId))
                     stationQuery = stationQuery.Where(cs => cs.ChargingHubId == hubId);
+                stationQuery = FilterStationsByType(stationQuery, currentType, vehicleType);
 
                 var stations    = await stationQuery.ToListAsync();
                 var stationIds  = stations.Select(s => s.RecId).ToList();
@@ -442,6 +462,8 @@ namespace OCPP.Core.Management.Controllers
                     {
                         StationRecId              = st.RecId,
                         ChargePointId             = st.ChargingPointId,
+                        CurrentType               = st.CurrentType,
+                        VehicleType               = st.VehicleType,
                         HubId                     = st.ChargingHubId,
                         HubName                   = hub?.ChargingHubName,
                         HubCity                   = hub?.City,
@@ -489,7 +511,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] string stationId = null,
             [FromQuery] DateTime? from = null,
             [FromQuery] DateTime? to = null,
-            [FromQuery] int tzOffsetMinutes = 330)
+            [FromQuery] int tzOffsetMinutes = 330,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -498,6 +522,9 @@ namespace OCPP.Core.Management.Controllers
                 var gunQuery = _dbContext.ChargingGuns.Where(g => g.Active == 1).AsQueryable();
                 if (!string.IsNullOrEmpty(stationId))
                     gunQuery = gunQuery.Where(g => g.ChargingStationId == stationId);
+                var typedStationIds = await ResolveTypedStationIdsAsync(currentType, vehicleType);
+                if (typedStationIds != null)
+                    gunQuery = gunQuery.Where(g => typedStationIds.Contains(g.ChargingStationId));
 
                 var guns       = await gunQuery.ToListAsync();
                 var stationIds = guns.Select(g => g.ChargingStationId).Distinct().ToList();
@@ -724,7 +751,9 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] DateTime? to = null,
             [FromQuery] string status = null,
             [FromQuery] int tzOffsetMinutes = 330,
-            [FromQuery] bool excludeZeroEnergy = false)
+            [FromQuery] bool excludeZeroEnergy = false,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
@@ -732,7 +761,7 @@ namespace OCPP.Core.Management.Controllers
 
                 var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
                 var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
-                var query    = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, status);
+                var query    = await BuildBaseQueryAsync(hubId, stationId, gunId, userId, fromUtc, toUtcExclusive, status, currentType, vehicleType);
                 if (excludeZeroEnergy) query = query.ExcludeZeroEnergy();
                 var sessions = await query.OrderByDescending(s => s.StartTime).ToListAsync();
                 var lookups  = await LoadEnrichmentLookupsAsync(sessions);
@@ -828,13 +857,16 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 50,
             [FromQuery] int tzOffsetMinutes = 330,
-            [FromQuery] bool excludeZeroEnergy = false)
+            [FromQuery] bool excludeZeroEnergy = false,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
                 EnforceAdminOnly();
 
-                var query = BuildHostedSessionQuery(hubId, stationId, gunId, from, to, status, tzOffsetMinutes);
+                var typedStationIds = await ResolveTypedStationIdsAsync(currentType, vehicleType);
+                var query = BuildHostedSessionQuery(hubId, stationId, gunId, from, to, status, tzOffsetMinutes, typedStationIds);
 
                 var stats = await query
                     .Select(s => new { s.Status, s.TotalEnergy, s.TotalCost, s.PartnerCredentialId })
@@ -926,13 +958,16 @@ namespace OCPP.Core.Management.Controllers
             [FromQuery] DateTime? to = null,
             [FromQuery] string status = null,
             [FromQuery] int tzOffsetMinutes = 330,
-            [FromQuery] bool excludeZeroEnergy = false)
+            [FromQuery] bool excludeZeroEnergy = false,
+            [FromQuery] string currentType = null,
+            [FromQuery] string vehicleType = null)
         {
             try
             {
                 EnforceAdminOnly();
 
-                var query = BuildHostedSessionQuery(hubId, stationId, gunId, from, to, status, tzOffsetMinutes);
+                var typedStationIds = await ResolveTypedStationIdsAsync(currentType, vehicleType);
+                var query = BuildHostedSessionQuery(hubId, stationId, gunId, from, to, status, tzOffsetMinutes, typedStationIds);
                 if (excludeZeroEnergy) query = query.ExcludeZeroEnergy();
                 var sessions = await query
                     .OrderByDescending(s => s.StartDateTime)
@@ -957,15 +992,51 @@ namespace OCPP.Core.Management.Controllers
         // PRIVATE HELPERS
         // ─────────────────────────────────────────────────────────────────────
 
+        /// <summary>True when an AC/DC or Car/Bike filter with a known value was sent.</summary>
+        private static bool IsStationTypeFilter(string currentType, string vehicleType) =>
+            ChargingStationTypes.NormalizeCurrentType(currentType) != null
+            || ChargingStationTypes.NormalizeVehicleType(vehicleType) != null;
+
+        /// <summary>
+        /// Narrows a station query to the AC/DC and Car/Bike filters. A blank or unknown value
+        /// doesn't filter.
+        /// </summary>
+        private static IQueryable<ChargingStation> FilterStationsByType(
+            IQueryable<ChargingStation> stations, string currentType, string vehicleType)
+        {
+            var ct = ChargingStationTypes.NormalizeCurrentType(currentType);
+            var vt = ChargingStationTypes.NormalizeVehicleType(vehicleType);
+            if (ct != null) stations = stations.Where(s => s.CurrentType == ct);
+            if (vt != null) stations = stations.Where(s => s.VehicleType == vt);
+            return stations;
+        }
+
+        /// <summary>
+        /// Ids of the stations matching the AC/DC and Car/Bike filters (deleted stations included,
+        /// so their past sessions still count), or null when neither filter is set.
+        /// </summary>
+        private async Task<List<string>> ResolveTypedStationIdsAsync(string currentType, string vehicleType)
+        {
+            if (!IsStationTypeFilter(currentType, vehicleType)) return null;
+            return await FilterStationsByType(_dbContext.ChargingStations, currentType, vehicleType)
+                .Select(s => s.RecId)
+                .ToListAsync();
+        }
+
         /// <summary>
         /// Builds the base ChargingSession query with all common filters applied.
         /// Hub filtering is resolved by looking up station IDs that belong to the hub.
         /// </summary>
         private async Task<IQueryable<ChargingSession>> BuildBaseQueryAsync(
             string hubId, string stationId, string gunId, string userId,
-            DateTime? from, DateTime? to, string status)
+            DateTime? from, DateTime? to, string status,
+            string currentType = null, string vehicleType = null)
         {
             var query = _dbContext.ChargingSessions.Where(s => s.Active == 1).AsQueryable();
+
+            var typedStationIds = await ResolveTypedStationIdsAsync(currentType, vehicleType);
+            if (typedStationIds != null)
+                query = query.Where(s => typedStationIds.Contains(s.ChargingStationID));
 
             if (!string.IsNullOrEmpty(stationId))
                 query = query.Where(s => s.ChargingStationID == stationId);
@@ -1267,7 +1338,8 @@ namespace OCPP.Core.Management.Controllers
 
         /// <summary>Filtered hosted (CPO roaming) sessions. Hub / station / gun map to LocationId / EvseUid / ConnectorId.</summary>
         private IQueryable<OcpiHostedSession> BuildHostedSessionQuery(
-            string hubId, string stationId, string gunId, DateTime? from, DateTime? to, string status, int tzOffsetMinutes)
+            string hubId, string stationId, string gunId, DateTime? from, DateTime? to, string status, int tzOffsetMinutes,
+            List<string> typedStationIds = null)
         {
             var fromUtc = from.HasValue ? LocalToUtc(from.Value, tzOffsetMinutes) : (DateTime?)null;
             var toUtcExclusive = to.HasValue ? (DateTime?)LocalToUtc(to.Value.Date.AddDays(1), tzOffsetMinutes) : null;
@@ -1275,6 +1347,8 @@ namespace OCPP.Core.Management.Controllers
             var query = _dbContext.OcpiHostedSessions.AsQueryable();
             if (!string.IsNullOrEmpty(hubId))       query = query.Where(s => s.LocationId == hubId);
             if (!string.IsNullOrEmpty(stationId))   query = query.Where(s => s.EvseUid == stationId);
+            // EvseUid is our ChargingStation.RecId
+            if (typedStationIds != null)            query = query.Where(s => typedStationIds.Contains(s.EvseUid));
             if (!string.IsNullOrEmpty(gunId))       query = query.Where(s => s.ConnectorId == gunId);
             if (fromUtc.HasValue)                   query = query.Where(s => s.StartDateTime >= fromUtc.Value);
             if (toUtcExclusive.HasValue)            query = query.Where(s => s.StartDateTime < toUtcExclusive.Value);

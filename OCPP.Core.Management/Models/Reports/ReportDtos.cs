@@ -208,6 +208,8 @@ namespace OCPP.Core.Management.Models.Reports
     {
         public string StationRecId { get; set; }
         public string ChargePointId { get; set; }
+        public string CurrentType { get; set; }   // "AC" | "DC"
+        public string VehicleType { get; set; }   // "Car" | "Bike"
         public string HubId { get; set; }
         public string HubName { get; set; }
         public string HubCity { get; set; }

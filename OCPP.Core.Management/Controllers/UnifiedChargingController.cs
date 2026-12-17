@@ -271,6 +271,8 @@ namespace OCPP.Core.Management.Controllers
                             Name = st.ChargePointName ?? st.ChargingPointId,
                             ChargePointId = st.ChargingPointId,
                             ImageId = st.ChargingStationImage,
+                            CurrentType = st.CurrentType,
+                            VehicleType = st.VehicleType,
                             TotalConnectors = chargers.Count,
                             AvailableConnectors = chargers.Count(c =>
                                 string.Equals(c.LastStatus ?? c.ChargerStatus, "Available", StringComparison.OrdinalIgnoreCase)),
@@ -1496,6 +1498,8 @@ namespace OCPP.Core.Management.Controllers
             Name = st.ChargePointName ?? st.ChargingPointId,
             ChargePointId = st.ChargingPointId,
             ImageId = st.ChargingStationImage,
+            CurrentType = st.CurrentType,
+            VehicleType = st.VehicleType,
             TotalConnectors = st.TotalChargers,
             AvailableConnectors = st.AvailableChargers,
             Connectors = MapLocalChargersToUnified(st.Chargers)
@@ -1787,12 +1791,23 @@ namespace OCPP.Core.Management.Controllers
             int gunCount = GetInt(st, "chargingGunCount") ?? 0;
             bool available = string.Equals(GetString(st, "status"), "AVAILABLE", StringComparison.OrdinalIgnoreCase);
 
+            // OCPI power_type per connector: AC_1_PHASE, AC_2_PHASE, AC_2_PHASE_SPLIT, AC_3_PHASE or DC
+            var powerTypes = GetArray(st, "chargers")
+                .Select(c => GetString(c, "powerType"))
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .ToList();
+            string currentType =
+                powerTypes.Any(p => p.Equals("DC", StringComparison.OrdinalIgnoreCase)) ? Database.EVCDTO.ChargingStationTypes.DC
+                : powerTypes.Count > 0 ? Database.EVCDTO.ChargingStationTypes.AC
+                : null;
+
             return new UnifiedStationDto
             {
                 Id = UnifiedId.Encode(ProviderType.Partner, GetInt(st, "id")?.ToString()),
                 ProviderType = ProviderType.Partner,
                 Name = GetString(st, "chargePointName") ?? GetString(st, "chargingPointId"),
                 Status = GetString(st, "status"),
+                CurrentType = currentType,
                 TotalConnectors = gunCount,
                 AvailableConnectors = available ? gunCount : 0,
                 // Order by our DB id so the 1..n fallback numbering (OCPI ids are often GUIDs) is stable
